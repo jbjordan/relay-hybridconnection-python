@@ -7,7 +7,7 @@ import pytest
 import websockets
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError, ConnectionClosedOK
 
-from src.hybrid_connection.stream import (
+from hybrid_connection.stream import (
     HybridConnectionStream,
     MESSAGE_TYPE_BINARY,
     MESSAGE_TYPE_TEXT,

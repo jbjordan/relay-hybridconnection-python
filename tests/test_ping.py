@@ -4,8 +4,8 @@ import asyncio
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from src.hybrid_connection.listener import HybridConnectionListener
-from src.hybrid_connection.token_provider import TokenProvider
+from hybrid_connection.listener import HybridConnectionListener
+from hybrid_connection.token_provider import TokenProvider
 
 
 @pytest.fixture
@@ -19,7 +19,7 @@ def listener():
 @pytest.mark.timeout(5)
 async def test_ping_task_starts_on_open(listener):
     """Test that ping task is started when listener opens."""
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         
         # Return accept message once, then block on recv() forever
@@ -60,7 +60,7 @@ async def test_ping_task_starts_on_open(listener):
 @pytest.mark.timeout(5)
 async def test_ping_task_cancelled_on_close(listener):
     """Test that ping task is cancelled when listener closes."""
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         
         # Return accept message once, then block on recv() forever
@@ -113,7 +113,7 @@ async def test_ping_sent_periodically(listener):
         future.set_result(None)
         return future
     
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         
         # Return accept message once, then block on recv() forever
@@ -151,7 +151,7 @@ async def test_ping_handles_connection_closed(listener):
     async def mock_ping_error():
         raise Exception("Connection closed")
     
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         
         # Return accept message once, then block on recv() forever
@@ -191,7 +191,7 @@ async def test_ping_stops_when_offline(listener):
         future.set_result(None)
         return future
     
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         
         # Return accept message once, then block on recv() forever
@@ -239,7 +239,7 @@ async def test_failed_ping_retires_connection_and_stops_reader(listener, failure
     listener.on_offline = offline.set
 
     with patch(
-        "src.hybrid_connection.listener.websockets.connect",
+        "hybrid_connection.listener.websockets.connect",
         new=AsyncMock(return_value=websocket),
     ):
         try:

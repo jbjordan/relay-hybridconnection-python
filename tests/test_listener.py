@@ -6,8 +6,8 @@ import string
 import pytest
 import asyncio
 from unittest.mock import Mock, AsyncMock, patch, MagicMock
-from src.hybrid_connection.listener import HybridConnectionListener
-from src.hybrid_connection.token_provider import TokenProvider
+from hybrid_connection.listener import HybridConnectionListener
+from hybrid_connection.token_provider import TokenProvider
 
 
 def generate_random_sas_key(length: int = 44) -> str:
@@ -184,7 +184,7 @@ class TestHybridConnectionListenerOpen:
         listener.on_connecting = on_connecting
         
         # Mock websockets.connect to avoid actual network call
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             # First recv returns accept, subsequent calls raise CancelledError to break loops
             mock_ws.recv = AsyncMock(side_effect=['{"type": "accept"}', asyncio.CancelledError()])
@@ -204,7 +204,7 @@ class TestHybridConnectionListenerOpen:
         token_provider = TokenProvider(self.sas_key_name, self.sas_key_value)
         listener = HybridConnectionListener(self.address, token_provider)
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=['{"type": "accept"}', asyncio.CancelledError()])
             mock_ws.ping = AsyncMock(side_effect=asyncio.CancelledError())
@@ -230,7 +230,7 @@ class TestHybridConnectionListenerOpen:
         token_provider = TokenProvider(self.sas_key_name, self.sas_key_value)
         listener = HybridConnectionListener(self.address, token_provider)
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=['{"type": "accept"}', asyncio.CancelledError()])
             mock_ws.ping = AsyncMock(side_effect=asyncio.CancelledError())
@@ -256,7 +256,7 @@ class TestHybridConnectionListenerOpen:
         
         listener.on_online = on_online
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=['{"type": "accept"}', asyncio.CancelledError()])
             mock_ws.ping = AsyncMock(side_effect=asyncio.CancelledError())
@@ -275,7 +275,7 @@ class TestHybridConnectionListenerOpen:
         token_provider = TokenProvider(self.sas_key_name, self.sas_key_value)
         listener = HybridConnectionListener(self.address, token_provider)
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_connect.side_effect = Exception("Connection failed")
             
             with pytest.raises(ConnectionError, match="Failed to open listener"):
@@ -294,7 +294,7 @@ class TestHybridConnectionListenerOpen:
         
         listener.on_offline = on_offline
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_connect.side_effect = Exception("Connection failed")
             
             try:
@@ -322,7 +322,7 @@ class TestHybridConnectionListenerClose:
         listener = HybridConnectionListener(self.address, token_provider)
         
         # First open the listener
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=['{"type": "accept"}', asyncio.CancelledError()])
             mock_ws.ping = AsyncMock(side_effect=asyncio.CancelledError())
@@ -343,7 +343,7 @@ class TestHybridConnectionListenerClose:
         token_provider = TokenProvider(self.sas_key_name, self.sas_key_value)
         listener = HybridConnectionListener(self.address, token_provider)
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=['{"type": "accept"}', asyncio.CancelledError()])
             mock_ws.ping = AsyncMock(side_effect=asyncio.CancelledError())
@@ -369,7 +369,7 @@ class TestHybridConnectionListenerClose:
         
         listener.on_offline = on_offline
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=['{"type": "accept"}', asyncio.CancelledError()])
             mock_ws.ping = AsyncMock(side_effect=asyncio.CancelledError())
@@ -397,7 +397,7 @@ class TestHybridConnectionListenerClose:
         token_provider = TokenProvider(self.sas_key_name, self.sas_key_value)
         listener = HybridConnectionListener(self.address, token_provider)
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=['{"type": "accept"}', asyncio.CancelledError()])
             mock_ws.ping = AsyncMock(side_effect=asyncio.CancelledError())
@@ -443,7 +443,7 @@ class TestHybridConnectionListenerRequestDispatch:
         # Mock request message (Azure Relay format)
         request_msg = '{"request": {"id": "req-123", "method": "GET", "requestTarget": "/test"}}'
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             # First recv returns accept, second returns request, third raises to exit loop
             mock_ws.recv = AsyncMock(side_effect=[
@@ -484,7 +484,7 @@ class TestHybridConnectionListenerRequestDispatch:
         request_msg = '{"request": {"id": "req-456", "method": "POST", "requestTarget": "/api", "body": true}}'
         body_data = b"test body content"
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=[
                 '{"type": "accept"}',
@@ -519,7 +519,7 @@ class TestHybridConnectionListenerRequestDispatch:
         
         request_msg = '{"request": {"id": "req-789", "method": "GET", "requestTarget": "/"}}'
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=[
                 '{"type": "accept"}',
@@ -562,7 +562,7 @@ class TestHybridConnectionListenerRequestDispatch:
         
         request_msg = '{"request": {"id": "req-async", "method": "GET", "requestTarget": "/"}}'
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=[
                 '{"type": "accept"}',
@@ -596,7 +596,7 @@ class TestHybridConnectionListenerRequestDispatch:
         
         request_msg = '{"request": {"id": "req-hdr", "method": "GET", "requestTarget": "/", "requestHeaders": {"User-Agent": "TestClient", "Accept": "text/html"}}}'
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=[
                 '{"type": "accept"}',
@@ -636,7 +636,7 @@ class TestHybridConnectionListenerRequestDispatch:
         request_msg1 = '{"request": {"id": "req-1", "method": "GET", "requestTarget": "/"}}'
         request_msg2 = '{"request": {"id": "req-2", "method": "GET", "requestTarget": "/"}}'
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=[
                 '{"type": "accept"}',
@@ -665,7 +665,7 @@ class TestHybridConnectionListenerRequestDispatch:
         # Don't set request_handler
         request_msg = '{"request": {"id": "req-none", "method": "GET", "requestTarget": "/"}}'
         
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=[
                 '{"type": "accept"}',

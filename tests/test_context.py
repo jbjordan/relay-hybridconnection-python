@@ -4,7 +4,7 @@ Unit tests for RelayedHttpListenerRequest and RelayedHttpListenerResponse classe
 
 import pytest
 from io import BytesIO
-from src.hybrid_connection.context import (
+from hybrid_connection.context import (
     RelayedHttpListenerRequest, 
     RelayedHttpListenerResponse,
     RelayedHttpListenerContext

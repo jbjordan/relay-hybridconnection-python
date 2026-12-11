@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, quote_plus, unquote_plus
 
 import pytest
 
-from src.hybrid_connection.token_provider import SecurityToken, TokenProvider
+from hybrid_connection.token_provider import SecurityToken, TokenProvider
 
 
 def generate_random_sas_key(length: int = 44) -> str:
@@ -211,7 +211,7 @@ class TestTokenProvider:
         
         # Mock time to get predictable expiry
         fixed_time = 1700000000.0
-        with patch('src.hybrid_connection.token_provider.time.time', return_value=fixed_time):
+        with patch('hybrid_connection.token_provider.time.time', return_value=fixed_time):
             token = provider.get_token(audience)
         
         # Parse the token to extract components
@@ -264,10 +264,10 @@ class TestTokenProvider:
         provider = TokenProvider(self.test_key_name, self.test_key)
         audience = "https://test.servicebus.windows.net/hc"
         
-        with patch('src.hybrid_connection.token_provider.time.time', return_value=1700000000.0):
+        with patch('hybrid_connection.token_provider.time.time', return_value=1700000000.0):
             token1 = provider.get_token(audience)
         
-        with patch('src.hybrid_connection.token_provider.time.time', return_value=1700001000.0):
+        with patch('hybrid_connection.token_provider.time.time', return_value=1700001000.0):
             token2 = provider.get_token(audience)
         
         # Extract signatures

@@ -8,7 +8,7 @@ import secrets
 import string
 
 import pytest
-from src.hybrid_connection.connection_string import RelayConnectionStringBuilder
+from hybrid_connection.connection_string import RelayConnectionStringBuilder
 
 
 def generate_random_sas_key(length: int = 44) -> str:

@@ -13,7 +13,7 @@ from websockets.exceptions import ConnectionClosed as _WSConnectionClosed
 from .connection_string import RelayConnectionStringBuilder
 from .token_provider import TokenProvider, SecurityToken, acquire_token
 from .options import TransportOptions, RetryPolicy, ListenerLimits
-from .errors import RelayError, ServerBusyError, relay_error, redact
+from .errors import ProtocolError, RelayError, ServerBusyError, relay_error, redact
 from .runtime import get_runtime_information
 from .http_stream import RequestBody, ResponseWriter
 from .protocol import (
@@ -82,6 +82,7 @@ class HybridConnectionListener:
         self._is_online = False
         self._protocol_handler = ProtocolHandler()
         self._current_token: Optional[SecurityToken] = None
+        self._token_lifetime: Optional[float] = None
         self._receive_task: Optional[asyncio.Task] = None
         self._token_renewal_task: Optional[asyncio.Task] = None
         self._reconnect_task: Optional[asyncio.Task] = None
@@ -231,6 +232,7 @@ class HybridConnectionListener:
             # Get a token for authentication
             async with asyncio.timeout(self.transport.open_timeout):
                 self._current_token = await acquire_token(self._token_provider, self._address)
+            self._token_lifetime = max(1.0, self._current_token.expires_in_seconds())
             
             # Build the WebSocket control channel URL
             ws_url = self._protocol_handler.build_control_channel_url(
@@ -469,6 +471,16 @@ class HybridConnectionListener:
                     body = b""
                     if parsed.get("body"):
                         body = await self._read_body_frames(websocket)
+                    if len(body) > self.limits.max_http_body_size:
+                        response = RelayedHttpListenerResponse()
+                        response.status_code = 413
+                        response.status_description = "Payload Too Large"
+                        await self._send_response(
+                            request_id=parsed["id"], response=response,
+                            rendezvous_address=parsed.get("address"), rendezvous_stream=None,
+                            control_websocket=websocket,
+                        )
+                        continue
                     if overloaded:
                         response = RelayedHttpListenerResponse()
                         response.status_code = 503
@@ -554,12 +566,13 @@ class HybridConnectionListener:
         async with asyncio.timeout(self.limits.body_timeout):
             frame = await websocket.recv()
         if not self._protocol_handler.is_binary_message(frame):
-            raise ValueError(
+            raise ProtocolError(
                 "Expected binary body frame after request/response message, "
-                f"got {type(frame).__name__}"
+                f"got {type(frame).__name__}",
+                is_transient=True,
             )
         if len(frame) > CONTROL_CHANNEL_MAX_BODY_SIZE:
-            raise ValueError("Control-channel body exceeds 64 KiB")
+            raise ProtocolError("Control-channel body exceeds 64 KiB", is_transient=True)
         return self._protocol_handler.decode_binary_body(frame)
 
     # ------------------------------------------------------------------ #
@@ -572,14 +585,32 @@ class HybridConnectionListener:
         """Handle a request that arrived fully over the control channel."""
         if control_websocket is None:
             control_websocket = self._websocket
+        rendezvous_address = parsed.get("address")
+        request_id = parsed.get("id")
+        if len(body) > self.limits.max_http_body_size:
+            response = RelayedHttpListenerResponse()
+            response.status_code = 413
+            response.status_description = "Payload Too Large"
+            await self._send_response(
+                request_id=request_id,
+                response=response,
+                rendezvous_address=rendezvous_address,
+                rendezvous_stream=None,
+                control_websocket=control_websocket,
+            )
+            return
+        body_stream = (
+            RequestBody.from_bytes(body, limit=self.limits.max_http_body_size)
+            if self.stream_requests
+            else None
+        )
         request = RelayedHttpListenerRequest(
             http_method=parsed["method"],
             url=parsed["requestTarget"],
             headers=parsed.get("requestHeaders", {}),
             body=body,
+            body_stream=body_stream,
         )
-        rendezvous_address = parsed.get("address")
-        request_id = parsed.get("id")
 
         await self._invoke_request_handler(
             request=request,
@@ -609,7 +640,9 @@ class HybridConnectionListener:
 
         try:
             websocket = await self.transport.connect(
-                url, default_factory=websockets.connect, max_size=self.limits.max_http_body_size
+                url,
+                default_factory=websockets.connect,
+                max_size=max(self.limits.max_http_body_size, CONTROL_CHANNEL_MAX_BODY_SIZE),
             )
         except Exception as exc:
             logger.warning("Failed to open rendezvous request WebSocket: %s", redact(exc))
@@ -686,11 +719,31 @@ class HybridConnectionListener:
                         stream.websocket, self.limits.max_http_body_size, self.limits.body_timeout
                     )
                 else:
-                    async with asyncio.timeout(self.limits.body_timeout):
-                        payload, message_type = await stream.receive()
+                    try:
+                        async with asyncio.timeout(self.limits.body_timeout):
+                            payload, message_type = await stream.receive()
+                    except RelayError as exc:
+                        sent = getattr(exc.__cause__, "sent", None)
+                        if exc.close_code == 1009 or getattr(sent, "code", None) == 1009:
+                            return
+                        raise
                     if message_type != "binary":
-                        raise ValueError("Expected binary HTTP request body")
+                        raise ProtocolError("Expected binary HTTP request body")
+                    if len(payload) > self.limits.max_http_body_size:
+                        response = RelayedHttpListenerResponse()
+                        response.status_code = 413
+                        response.status_description = "Payload Too Large"
+                        await self._send_response(
+                            request_id=parsed.get("id"),
+                            response=response,
+                            rendezvous_address=parsed.get("address") or stream.address,
+                            rendezvous_stream=stream,
+                            control_websocket=None,
+                        )
+                        continue
                     body = payload
+            elif self.stream_requests:
+                body_stream = RequestBody.from_bytes(b"", limit=self.limits.max_http_body_size)
 
             request = RelayedHttpListenerRequest(
                 http_method=parsed["method"],
@@ -707,6 +760,8 @@ class HybridConnectionListener:
                 control_websocket=None,
             )
             if body_stream is not None:
+                if body_stream.exceeded_limit:
+                    return
                 await body_stream.drain()
 
     async def _invoke_request_handler(
@@ -744,7 +799,7 @@ class HybridConnectionListener:
                     url = self._protocol_handler.build_rendezvous_request_url(rendezvous_address)
                     ws = await self.transport.connect(
                         url, default_factory=websockets.connect,
-                        max_size=self.limits.max_http_body_size,
+                        max_size=max(self.limits.max_http_body_size, CONTROL_CHANNEL_MAX_BODY_SIZE),
                     )
                     response_stream = HybridConnectionStream(ws, address=url, transport=self.transport)
                     owns_stream = True
@@ -810,8 +865,12 @@ class HybridConnectionListener:
                         if not response_sent["value"]:
                             context.response.output_stream.take()
                             context.response.headers.clear()
-                            context.response.status_code = 500
-                            context.response.status_description = "Internal Server Error"
+                            if isinstance(exc, ProtocolError) and exc.status_code == 413:
+                                context.response.status_code = 413
+                                context.response.status_description = "Payload Too Large"
+                            else:
+                                context.response.status_code = 500
+                                context.response.status_description = "Internal Server Error"
                 if not response_sent["value"]:
                     await context.response.close()
         except TimeoutError as exc:
@@ -905,7 +964,9 @@ class HybridConnectionListener:
             raise ConnectionError("Cannot upgrade response: listener is closed")
         url = self._protocol_handler.build_rendezvous_request_url(rendezvous_address)
         websocket = await self.transport.connect(
-            url, default_factory=websockets.connect, max_size=self.limits.max_http_body_size
+            url,
+            default_factory=websockets.connect,
+            max_size=max(self.limits.max_http_body_size, CONTROL_CHANNEL_MAX_BODY_SIZE),
         )
         stream = HybridConnectionStream(websocket, address=url, transport=self.transport)
         if self._closed:
@@ -1119,51 +1180,106 @@ class HybridConnectionListener:
         websocket = self._websocket
         if websocket is None:
             return
+        renewal_failures = 0
         try:
             while (
                 self._is_online
                 and self._websocket is websocket
                 and self._current_token
             ):
-                # Calculate time until token expires
                 expires_in = self._current_token.expires_in_seconds()
-                
-                # Renew when 50% of validity remains (or if already expired)
-                token_validity = getattr(self._token_provider, "token_validity_seconds", 600)
-                renewal_threshold = token_validity * 0.5
-                
-                if expires_in <= renewal_threshold:
-                    # Time to renew the token
+                if not getattr(self._token_provider, "is_renewable", True):
+                    if expires_in > 0:
+                        await asyncio.sleep(max(1.0, expires_in))
+                        continue
                     try:
-                        # Generate a new token
+                        await acquire_token(self._token_provider, self._address)
+                    except Exception as exc:
+                        err = relay_error(exc, tracking_id=self.tracking_id, listener=True)
+                        logger.warning(
+                            "Preissued listener token expired and cannot be renewed: %s",
+                            err,
+                            extra={"tracking_id": self.tracking_id},
+                        )
+                        self._on_connection_lost(websocket, err)
+                        return
+
+                provider_validity = getattr(self._token_provider, "token_validity_seconds", None)
+                if provider_validity is not None:
+                    token_validity = float(provider_validity)
+                else:
+                    if self._token_lifetime is None:
+                        self._token_lifetime = max(1.0, expires_in)
+                    token_validity = self._token_lifetime
+                renewal_threshold = token_validity * 0.5
+                unchanged_token = False
+                backoff_delay = None
+
+                if expires_in <= renewal_threshold:
+                    try:
                         async with asyncio.timeout(self.transport.open_timeout):
                             new_token = await acquire_token(self._token_provider, self._address)
-                        
-                        # Send renewToken message to the relay
-                        renew_message = self._protocol_handler.build_renew_token_message(
-                            new_token.token
-                        )
-                        async with asyncio.timeout(self.transport.write_timeout), self._control_send_lock:
-                            if not self._is_online or self._websocket is not websocket:
-                                break
-                            await websocket.send(renew_message)
-                            self._current_token = new_token
-                        logger.info("Listener token renewed", extra={
-                            "tracking_id": self.tracking_id,
-                            "expires_at": new_token.expires_at_utc,
-                        })
 
-                    except (_WSConnectionClosed, OSError) as exc:
-                        logger.warning("Token renewal lost the control channel: %s", redact(exc))
-                        self._on_connection_lost(websocket, exc)
-                        return
+                        if new_token.token != self._current_token.token:
+                            renew_message = self._protocol_handler.build_renew_token_message(
+                                new_token.token
+                            )
+                            try:
+                                async with asyncio.timeout(self.transport.write_timeout), self._control_send_lock:
+                                    if not self._is_online or self._websocket is not websocket:
+                                        break
+                                    await websocket.send(renew_message)
+                            except (_WSConnectionClosed, OSError, TimeoutError) as exc:
+                                logger.warning("Token renewal lost the control channel: %s", redact(exc))
+                                self._on_connection_lost(websocket, exc)
+                                return
+                            self._current_token = new_token
+                            self._token_lifetime = max(1.0, new_token.expires_in_seconds())
+                            if provider_validity is None:
+                                token_validity = self._token_lifetime
+                            logger.info("Listener token renewed", extra={
+                                "tracking_id": self.tracking_id,
+                                "expires_at": new_token.expires_at_utc,
+                            })
+                        else:
+                            self._current_token = new_token
+                            unchanged_token = True
+                        renewal_failures = 0
+                        expires_in = self._current_token.expires_in_seconds()
                     except Exception as exc:
-                        logger.warning("Failed to renew the listener token; will retry: %s", redact(exc))
-                
-                # Wait before checking again (check every 10% of validity period, or 1 second minimum)
-                check_interval = max(0.1, min(token_validity * 0.1, max(0.1, expires_in / 2)))
+                        err = relay_error(exc, tracking_id=self.tracking_id, listener=True)
+                        if not err.is_transient:
+                            if self._current_token.is_expired:
+                                logger.warning(
+                                    "Listener token expired and renewal failed permanently: %s",
+                                    err,
+                                    extra={"tracking_id": self.tracking_id},
+                                )
+                                self._on_connection_lost(websocket, err)
+                                return
+                            logger.warning(
+                                "Listener token renewal failed with non-transient error: %s",
+                                err,
+                                extra={"tracking_id": self.tracking_id},
+                            )
+                            backoff_delay = max(1.0, self._current_token.expires_in_seconds())
+                        else:
+                            renewal_failures += 1
+                            backoff_delay = max(1.0, self.retry_policy.delay(renewal_failures))
+                            logger.warning(
+                                "Failed to renew the listener token; will retry: %s",
+                                redact(exc),
+                                extra={"tracking_id": self.tracking_id, "attempt": renewal_failures},
+                            )
+
+                if backoff_delay is not None:
+                    check_interval = backoff_delay
+                elif unchanged_token:
+                    check_interval = max(1.0, min(token_validity * 0.1, max(1.0, expires_in / 2)))
+                else:
+                    check_interval = max(0.1, min(token_validity * 0.1, max(0.1, expires_in / 2)))
                 await asyncio.sleep(check_interval)
-                
+
         except asyncio.CancelledError:
             raise
         except Exception as exc:

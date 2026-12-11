@@ -217,6 +217,8 @@ class TokenProvider:
 class SasTokenProvider:
     """Use a preissued SAS without storing its signing key."""
 
+    is_renewable = False
+
     def __init__(self, token: str):
         if not token.startswith("SharedAccessSignature "):
             raise ValueError("Expected a SharedAccessSignature token")

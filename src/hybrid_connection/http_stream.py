@@ -8,14 +8,31 @@ from .protocol import CONTROL_CHANNEL_MAX_BODY_SIZE
 
 
 class RequestBody:
-    def __init__(self, websocket, limit, timeout):
-        self._fragments = websocket.recv_streaming().__aiter__()
-        self._buffer = b""
-        self._total = 0
+    def __init__(self, websocket, limit, timeout, *, _initial_bytes=None):
+        if websocket is None:
+            data = b"" if _initial_bytes is None else bytes(_initial_bytes)
+            self._fragments = None
+            self._buffer = data
+            self._total = len(data)
+            self._done = True
+            self.has_data = len(data) > 0
+            self.known_length = len(data)
+        else:
+            self._fragments = websocket.recv_streaming().__aiter__()
+            self._buffer = b""
+            self._total = 0
+            self._done = False
+            self.has_data = True
+            self.known_length = None
         self._limit = limit
         self._timeout = timeout
-        self._done = False
+        self.exceeded_limit = False
         self._lock = asyncio.Lock()
+
+    @classmethod
+    def from_bytes(cls, data: bytes = b"", limit: int | None = None) -> "RequestBody":
+        effective_limit = len(data) if limit is None else limit
+        return cls(None, effective_limit, None, _initial_bytes=data)
 
     async def read(self, size=65536):
         if size < 0:
@@ -24,6 +41,11 @@ class RequestBody:
         if size == 0:
             return b""
         async with self._lock:
+            if self._limit is not None and self._total > self._limit:
+                self.exceeded_limit = True
+                raise ProtocolError(
+                    "HTTP request body exceeds configured limit", status_code=413
+                )
             while not self._buffer and not self._done:
                 try:
                     async with asyncio.timeout(self._timeout):
@@ -34,8 +56,11 @@ class RequestBody:
                 if not isinstance(chunk, bytes):
                     raise ProtocolError("Expected a binary HTTP body")
                 self._total += len(chunk)
-                if self._total > self._limit:
-                    raise ProtocolError("HTTP request body exceeds configured limit")
+                if self._limit is not None and self._total > self._limit:
+                    self.exceeded_limit = True
+                    raise ProtocolError(
+                        "HTTP request body exceeds configured limit", status_code=413
+                    )
                 self._buffer = chunk
             result, self._buffer = self._buffer[:size], self._buffer[size:]
             return result

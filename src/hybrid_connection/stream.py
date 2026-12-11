@@ -180,12 +180,19 @@ class HybridConnectionStream:
                     return result
             except _WSConnectionClosedOK:
                 self._closed = True
+                if self._shutdown_timer:
+                    self._shutdown_timer.cancel()
                 return b""
             except asyncio.CancelledError:
-                await self.close()
+                self.abort()
                 raise
-            except (_WSConnectionClosed, OSError, TimeoutError) as exc:
-                await self.close()
+            except _WSConnectionClosed as exc:
+                self._closed = True
+                if self._shutdown_timer:
+                    self._shutdown_timer.cancel()
+                raise relay_error(exc, tracking_id=self.tracking_id) from exc
+            except (OSError, TimeoutError) as exc:
+                self.abort()
                 raise relay_error(exc, tracking_id=self.tracking_id) from exc
 
     async def write(self, data: bytes) -> None:
@@ -211,12 +218,14 @@ class HybridConnectionStream:
                 async with asyncio.timeout(self._transport.write_timeout):
                     await self._websocket.drain()
             except (OSError, TimeoutError) as exc:
-                self._websocket.transport.abort()
+                self.abort()
                 raise relay_error(exc, tracking_id=self.tracking_id) from exc
 
     def abort(self) -> None:
         """Immediately release the transport without a graceful handshake."""
-        self._websocket.transport.abort()
+        transport = getattr(self._websocket, "transport", None)
+        if transport is not None:
+            transport.abort()
         self._closed = True
         if self._shutdown_timer:
             self._shutdown_timer.cancel()
