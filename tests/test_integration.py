@@ -5,16 +5,32 @@ These tests connect to a real Azure Relay instance to validate
 the full request/response cycle. They are skipped when relay-python is unset
 or SKIP_INTEGRATION is enabled (1, true, yes, or on).
 """
+import hashlib
 import pytest
 import asyncio
 import aiohttp
-from hybrid_connection import HybridConnectionListener
+from hybrid_connection import (
+    AuthorizationError,
+    HybridConnectionClient,
+    HybridConnectionListener,
+    RelayConnectionStringBuilder,
+    TokenProvider,
+)
 
 # The shared test fixture gates live tests before any network access.
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.timeout(120)  # 2 minute timeout for integration tests
 ]
+
+
+def _relay_auth_headers(connection_string: str, relay_url: str) -> dict[str, str]:
+    """Build optional ServiceBusAuthorization header so HTTP tests work with or without anonymous access."""
+    builder = RelayConnectionStringBuilder(connection_string)
+    provider = builder.create_token_provider()
+    if provider is None:
+        return {}
+    return {"ServiceBusAuthorization": provider.get_token(relay_url).token}
 
 
 @pytest.fixture
@@ -275,3 +291,234 @@ async def test_request_with_custom_headers(connection_string, relay_url):
     
     finally:
         await listener.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_duplex_rendezvous_and_shutdown(connection_string):
+    """Verify live WebSocket rendezvous text, binary, and graceful write-side shutdown."""
+    listener = HybridConnectionListener.from_connection_string(connection_string)
+    client = HybridConnectionClient.from_connection_string(connection_string)
+
+    await listener.open()
+    try:
+        accept_task = asyncio.create_task(listener.accept_connection())
+        sender_stream = await client.create_connection(
+            request_headers={"X-Integration-Role": "duplex-sender"}
+        )
+        listener_stream = await asyncio.wait_for(accept_task, timeout=15)
+
+        try:
+            assert listener_stream.connect_headers.get("X-Integration-Role") == "duplex-sender"
+
+            # Text frame: sender -> listener
+            await sender_stream.send_text("hello over live relay")
+            text_payload, text_kind = await listener_stream.receive()
+            assert (text_payload, text_kind) == ("hello over live relay", "text")
+
+            # Binary frame: listener -> sender
+            binary_data = bytes(range(256)) * 16
+            await listener_stream.send_bytes(binary_data)
+            bin_payload, bin_kind = await sender_stream.receive()
+            assert (bin_payload, bin_kind) == (binary_data, "binary")
+
+            # Byte-stream write + half-close shutdown: sender -> listener reads until EOF
+            await sender_stream.write(b"part-one:")
+            await sender_stream.write(b"part-two")
+            await sender_stream.shutdown()
+
+            received_parts = []
+            while chunk := await listener_stream.read(4096):
+                received_parts.append(chunk)
+            assert b"".join(received_parts) == b"part-one:part-two"
+        finally:
+            await sender_stream.close()
+            await listener_stream.close()
+    finally:
+        await listener.close()
+
+
+@pytest.mark.asyncio
+async def test_accept_handler_rejection_and_subprotocol_negotiation(connection_string):
+    """Verify custom 403 WebSocket rejection and Sec-WebSocket-Protocol negotiation."""
+    listener = HybridConnectionListener.from_connection_string(
+        connection_string,
+        subprotocols=["relay.echo.v1"],
+    )
+
+    def verify_client(context):
+        if context.request.get_header("X-Client-Token") != "allow-me":
+            context.response.status_code = 403
+            context.response.status_description = "Forbidden client"
+            return False
+        return True
+
+    listener.accept_handler = verify_client
+    client = HybridConnectionClient.from_connection_string(connection_string)
+
+    await listener.open()
+    try:
+        # 1. Unauthorized sender receives AuthorizationError (HTTP 403)
+        with pytest.raises(AuthorizationError) as exc_info:
+            await client.create_connection(request_headers={"X-Client-Token": "deny-me"})
+        assert exc_info.value.status_code == 403
+
+        # 2. Authorized sender negotiates the shared subprotocol end-to-end
+        accept_task = asyncio.create_task(listener.accept_connection())
+        sender_stream = await client.create_connection(
+            request_headers={"X-Client-Token": "allow-me"},
+            subprotocols=["unsupported.v0", "relay.echo.v1"],
+        )
+        listener_stream = await asyncio.wait_for(accept_task, timeout=15)
+
+        try:
+            assert sender_stream.websocket.subprotocol == "relay.echo.v1"
+            assert listener_stream.websocket.subprotocol == "relay.echo.v1"
+
+            await sender_stream.send_text("subprotocol-ok")
+            echoed, kind = await listener_stream.receive()
+            assert (echoed, kind) == ("subprotocol-ok", "text")
+        finally:
+            await sender_stream.close()
+            await listener_stream.close()
+    finally:
+        await listener.close()
+
+
+@pytest.mark.asyncio
+async def test_large_http_request_and_response_over_rendezvous(connection_string, relay_url):
+    """Verify >64 KiB HTTP request and response bodies traverse Azure Relay rendezvous sockets."""
+    listener = HybridConnectionListener.from_connection_string(connection_string)
+    large_request_body = (b"request-block-" * 7500)  # ~105 KiB (> 64 KiB control limit)
+    large_response_body = (b"response-block-" * 9000)  # ~135 KiB (> 64 KiB control limit)
+    expected_request_sha = hashlib.sha256(large_request_body).hexdigest()
+
+    async def handle_large_payloads(context):
+        incoming = context.request.read_body()
+        context.response.status_code = 200
+        context.response.headers["Content-Type"] = "application/octet-stream"
+        context.response.headers["X-Request-Sha256"] = hashlib.sha256(incoming).hexdigest()
+        context.response.headers["X-Request-Bytes"] = str(len(incoming))
+        context.response.output_stream.write(large_response_body)
+        await context.response.close()
+
+    listener.request_handler = handle_large_payloads
+    headers = _relay_auth_headers(connection_string, relay_url)
+
+    await listener.open()
+    try:
+        async with aiohttp.ClientSession() as session:
+            # 1. Large POST (>64 KiB request pointer) + large (>64 KiB) response
+            async with session.post(relay_url, data=large_request_body, headers=headers) as resp:
+                body = await resp.read()
+                assert resp.status == 200
+                assert resp.headers.get("X-Request-Bytes") == str(len(large_request_body))
+                assert resp.headers.get("X-Request-Sha256") == expected_request_sha
+                assert body == large_response_body
+
+            # 2. Small GET over control channel upgraded to rendezvous for >64 KiB response
+            async with session.get(relay_url, headers=headers) as resp:
+                upgraded_body = await resp.read()
+                assert resp.status == 200
+                assert resp.headers.get("X-Request-Bytes") == "0"
+                assert upgraded_body == large_response_body
+    finally:
+        await listener.close()
+
+
+@pytest.mark.asyncio
+async def test_streaming_http_request_and_streaming_response(connection_string, relay_url):
+    """Verify incremental HTTP request reading (stream_requests=True) and write_async response streaming."""
+    listener = HybridConnectionListener.from_connection_string(
+        connection_string,
+        stream_requests=True,
+    )
+
+    async def stream_echo_handler(context):
+        context.response.status_code = 200
+        context.response.headers["Content-Type"] = "application/octet-stream"
+        total_received = 0
+        async for chunk in context.request.iter_body(chunk_size=16384):
+            total_received += len(chunk)
+            await context.response.output_stream.write_async(chunk)
+        await context.response.output_stream.write_async(f"|total={total_received}".encode("ascii"))
+        await context.response.close()
+
+    listener.request_handler = stream_echo_handler
+    headers = _relay_auth_headers(connection_string, relay_url)
+    source_chunks = [b"A" * 32768, b"B" * 32768, b"C" * 16384]  # 80 KiB total
+
+    async def upload_chunks():
+        for part in source_chunks:
+            yield part
+            await asyncio.sleep(0.05)
+
+    await listener.open()
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(relay_url, data=upload_chunks(), headers=headers) as resp:
+                response_bytes = await resp.read()
+                assert resp.status == 200
+                expected = b"".join(source_chunks) + f"|total={sum(len(c) for c in source_chunks)}".encode("ascii")
+                assert response_bytes == expected
+    finally:
+        await listener.close()
+
+
+@pytest.mark.asyncio
+async def test_live_runtime_information_reports_active_listener(connection_string):
+    """Verify get_runtime_information() returns live metadata including listener_count >= 1."""
+    listener = HybridConnectionListener.from_connection_string(connection_string)
+    client = HybridConnectionClient.from_connection_string(connection_string)
+
+    await listener.open()
+    try:
+        listener_info = await listener.get_runtime_information()
+        client_info = await client.get_runtime_information()
+
+        assert listener_info.listener_count >= 1
+        assert client_info.listener_count >= 1
+        assert isinstance(listener_info.requires_client_authorization, bool)
+    finally:
+        await listener.close()
+
+
+@pytest.mark.asyncio
+async def test_live_token_renewal_over_open_control_channel(connection_string, relay_url):
+    """Verify short-lived SAS tokens renew over an open control channel without dropping traffic."""
+    builder = RelayConnectionStringBuilder(connection_string)
+    if not builder.shared_access_key_name or not builder.shared_access_key:
+        pytest.skip("Live token renewal test requires a SharedAccessKey connection string")
+    short_lived_provider = TokenProvider(
+        builder.shared_access_key_name,
+        builder.shared_access_key,
+        token_validity_seconds=8,
+    )
+    listener = HybridConnectionListener(builder.build_uri(), short_lived_provider)
+
+    async def ok_handler(context):
+        context.response.status_code = 200
+        context.response.output_stream.write(b"still-online-after-renewal")
+        await context.response.close()
+
+    listener.request_handler = ok_handler
+    headers = _relay_auth_headers(connection_string, relay_url)
+
+    await listener.open()
+    try:
+        initial_token = listener._current_token.token
+
+        # Wait for the 50% renewal window (~4s) to send renewToken and update _current_token
+        async with asyncio.timeout(12):
+            while listener._current_token.token == initial_token:
+                await asyncio.sleep(0.25)
+
+        assert listener.is_online
+        assert listener._current_token.token != initial_token
+
+        async with aiohttp.ClientSession() as session:
+            async with session.get(relay_url, headers=headers) as resp:
+                assert resp.status == 200
+                assert await resp.read() == b"still-online-after-renewal"
+    finally:
+        await listener.close()
+

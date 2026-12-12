@@ -684,3 +684,337 @@ class TestHybridConnectionListenerRequestDispatch:
             
             # Should still send a response (default values)
             assert mock_ws.send.called
+
+
+@pytest.mark.asyncio
+class TestListenerOverloadRendezvousAndLifecycle:
+    """Tests for listener capacity shedding, rendezvous framing errors, upgrades, and reopen guards."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        self.token_provider = TokenProvider("RootManageSharedAccessKey", generate_random_sas_key())
+        self.address = "sb://contoso.servicebus.windows.net/hc1"
+
+    async def test_from_connection_string_rejects_anonymous_listener(self):
+        """Unlike senders, a HybridConnectionListener cannot open anonymously without credentials."""
+        with pytest.raises(ValueError, match="Listener requires authentication"):
+            HybridConnectionListener.from_connection_string(
+                "Endpoint=sb://contoso.servicebus.windows.net/;EntityPath=hc1"
+            )
+
+    async def test_open_timeout_and_reopen_lifecycle_guards(self):
+        """Stalled opens raise RelayTimeoutError; clean closes can reopen while incomplete closes cannot."""
+        from hybrid_connection.errors import RelayTimeoutError
+        from hybrid_connection.options import TransportOptions
+
+        async def never_connects(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        stalled_listener = HybridConnectionListener(
+            self.address,
+            self.token_provider,
+            transport=TransportOptions(open_timeout=0.02, websocket_factory=never_connects),
+        )
+        with pytest.raises(RelayTimeoutError):
+            await stalled_listener.open()
+        assert stalled_listener.is_online is False
+        assert stalled_listener._should_reconnect is False
+
+        # 2. Clean open -> close -> reopen works; incomplete close blocks reopen
+        idle_ws_1 = AsyncMock()
+        idle_ws_1.recv = AsyncMock(side_effect=asyncio.Event().wait)
+        idle_ws_2 = AsyncMock()
+        idle_ws_2.recv = AsyncMock(side_effect=asyncio.Event().wait)
+
+        reopenable = HybridConnectionListener(
+            self.address,
+            self.token_provider,
+            transport=TransportOptions(websocket_factory=AsyncMock(side_effect=[idle_ws_1, idle_ws_2])),
+        )
+        await reopenable.open()
+        await reopenable.close()
+        assert reopenable.is_online is False
+
+        await reopenable.open()
+        assert reopenable.is_online is True
+        await reopenable.close()
+
+        # Simulate an interrupted close() that has not finished cleanup yet
+        reopenable._closed = True
+        reopenable._close_complete = False
+        with pytest.raises(RuntimeError, match="Listener shutdown is incomplete"):
+            await reopenable.open()
+        reopenable._close_complete = True
+
+    async def test_accept_connection_raises_last_error_when_stopped_after_terminal_failure(self):
+        """Callers awaiting accept_connection() after terminal failure receive the underlying RelayError."""
+        from hybrid_connection.errors import AuthorizationError
+
+        listener = HybridConnectionListener(self.address, self.token_provider)
+        listener.last_error = AuthorizationError("Invalid SAS signature", is_transient=False)
+        listener._should_reconnect = False
+
+        with pytest.raises(AuthorizationError, match="Invalid SAS signature"):
+            await listener.accept_connection()
+
+    async def test_control_channel_ignores_stray_binary_and_unexpected_commands(self):
+        """Unexpected binary frames, renewToken echoes, and unknown JSON commands do not drop the listener."""
+        import json
+
+        listener = HybridConnectionListener(self.address, self.token_provider)
+        handled = []
+        listener.request_handler = lambda ctx: handled.append(ctx.request.url)
+
+        ws = AsyncMock()
+        ws.recv = AsyncMock(
+            side_effect=[
+                b"\x00\x01stray-binary",
+                json.dumps({"renewToken": {"token": "ignored"}}),
+                json.dumps({"customUnknownCommand": {}}),
+                json.dumps({"request": {"id": "req-ok", "method": "GET", "requestTarget": "/health"}}),
+                asyncio.CancelledError(),
+            ]
+        )
+        listener._websocket = ws
+        listener._is_online = True
+
+        with pytest.raises(asyncio.CancelledError):
+            await listener._receive_loop()
+        if listener._dispatch_tasks:
+            await asyncio.gather(*listener._dispatch_tasks)
+
+        assert handled == ["/health"]
+        assert listener.is_online is True
+        await listener.close()
+
+    async def test_overloaded_listener_sheds_rendezvous_pointer_and_accept_with_503(self):
+        """At max_concurrent_requests, both rendezvous HTTP pointers and WebSocket accepts get HTTP 503."""
+        import json
+        import websockets
+        from hybrid_connection.options import ListenerLimits
+
+        received_over_rendezvous = []
+
+        async def fake_rendezvous_relay(rws):
+            await rws.send(
+                json.dumps(
+                    {
+                        "request": {
+                            "id": "rv-overloaded-1",
+                            "method": "POST",
+                            "requestTarget": "/large-upload",
+                            "body": False,
+                        }
+                    }
+                )
+            )
+            received_over_rendezvous.append(json.loads(await rws.recv()))
+            await rws.wait_closed()
+
+        async with websockets.serve(fake_rendezvous_relay, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            rv_url = f"ws://127.0.0.1:{port}/$hc/hc1?sb-hc-action=request"
+            accept_url = f"ws://127.0.0.1:{port}/$hc/hc1?sb-hc-action=accept"
+
+            listener = HybridConnectionListener(
+                self.address,
+                self.token_provider,
+                limits=ListenerLimits(max_concurrent_requests=1),
+            )
+            busy_task = asyncio.create_task(asyncio.Event().wait())
+            listener._dispatch_tasks.add(busy_task)
+            listener._is_online = True
+
+            control_ws = AsyncMock()
+            control_ws.recv = AsyncMock(
+                side_effect=[
+                    json.dumps({"request": {"address": rv_url}}),
+                    json.dumps({"accept": {"address": accept_url, "id": "ws-1", "connectHeaders": {}}}),
+                    asyncio.CancelledError(),
+                ]
+            )
+            listener._websocket = control_ws
+
+            try:
+                with patch.object(listener, "_reject_rendezvous", new=AsyncMock()) as mock_reject:
+                    with pytest.raises(asyncio.CancelledError):
+                        await listener._receive_loop()
+
+                assert len(received_over_rendezvous) == 1
+                assert received_over_rendezvous[0]["response"]["requestId"] == "rv-overloaded-1"
+                assert received_over_rendezvous[0]["response"]["statusCode"] == 503
+                assert received_over_rendezvous[0]["response"]["statusDescription"] == "Listener capacity exceeded"
+                assert not listener._open_streams
+
+                mock_reject.assert_awaited_once_with(
+                    address=accept_url,
+                    status_code=503,
+                    status_description="Listener capacity exceeded",
+                )
+            finally:
+                busy_task.cancel()
+                await asyncio.gather(busy_task, return_exceptions=True)
+                listener._dispatch_tasks.discard(busy_task)
+                await listener.close()
+
+    @pytest.mark.parametrize(
+        "bad_rendezvous_frame",
+        [
+            b"unexpected-binary-envelope",
+            "{malformed-json",
+            '{"accept": {"address": "wss://example/$hc/hc1?sb-hc-action=accept"}}',
+        ],
+        ids=["binary-envelope", "malformed-json", "wrong-command-kind"],
+    )
+    async def test_rendezvous_http_socket_closes_cleanly_on_invalid_initial_frames(
+        self, bad_rendezvous_frame
+    ):
+        """Unexpected frame types, corrupt JSON, or non-request envelopes close the rendezvous socket."""
+        import websockets
+
+        async def misbehaving_relay(rws):
+            await rws.send(bad_rendezvous_frame)
+            await rws.wait_closed()
+
+        listener = HybridConnectionListener(self.address, self.token_provider)
+        invoked = []
+        listener.request_handler = lambda ctx: invoked.append(ctx)
+
+        async with websockets.serve(misbehaving_relay, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            await listener._handle_rendezvous_request(
+                f"ws://127.0.0.1:{port}/$hc/hc1?sb-hc-action=request"
+            )
+
+        assert invoked == []
+        assert not listener._open_streams
+        await listener.close()
+
+    async def test_rendezvous_http_missing_or_invalid_addresses_and_non_binary_body(self):
+        """Missing/invalid rendezvous URLs return safely, while a text body frame raises ProtocolError."""
+        import json
+        import websockets
+        from hybrid_connection.errors import ProtocolError
+
+        listener = HybridConnectionListener(self.address, self.token_provider)
+
+        # Missing or non-WebSocket rendezvous addresses are ignored safely
+        await listener._handle_rendezvous_request(None)
+        await listener._handle_rendezvous_request("https://not-a-websocket/hc1")
+
+        async def text_body_relay(rws):
+            await rws.send(
+                json.dumps(
+                    {
+                        "request": {
+                            "id": "bad-body-1",
+                            "method": "POST",
+                            "requestTarget": "/upload",
+                            "body": True,
+                        }
+                    }
+                )
+            )
+            await rws.send("this-should-have-been-binary")
+            await rws.wait_closed()
+
+        async with websockets.serve(text_body_relay, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with pytest.raises(ProtocolError, match="Expected binary HTTP request body"):
+                await listener._handle_rendezvous_request(
+                    f"ws://127.0.0.1:{port}/$hc/hc1?sb-hc-action=request"
+                )
+
+        assert not listener._open_streams
+        await listener.close()
+
+    async def test_large_buffered_response_upgrades_control_request_to_rendezvous_socket(self):
+        """A >64 KiB response to a control-channel request automatically upgrades via rendezvous_address."""
+        import json
+        import websockets
+
+        large_payload = b"R" * (70 * 1024)
+        captured_frames = []
+
+        async def relay_rendezvous(rws):
+            captured_frames.append(json.loads(await rws.recv()))
+            captured_frames.append(await rws.recv())
+            await rws.close()
+
+        async with websockets.serve(relay_rendezvous, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            rv_url = f"ws://127.0.0.1:{port}/$hc/hc1?sb-hc-action=request"
+
+            listener = HybridConnectionListener(self.address, self.token_provider)
+            control_ws = AsyncMock()
+            listener._websocket = control_ws
+            listener._is_online = True
+
+            def handler(ctx):
+                ctx.response.status_code = 200
+                ctx.response.headers["Content-Type"] = "application/octet-stream"
+                ctx.response.output_stream.write(large_payload)
+
+            listener.request_handler = handler
+
+            await listener._handle_control_request(
+                {
+                    "id": "upgrade-1",
+                    "method": "GET",
+                    "requestTarget": "/download",
+                    "requestHeaders": {},
+                    "address": rv_url,
+                },
+                b"",
+                control_websocket=control_ws,
+            )
+            if listener._dispatch_tasks:
+                await asyncio.gather(*listener._dispatch_tasks)
+
+            # Control channel was not used for the oversized payload
+            control_ws.send.assert_not_awaited()
+            assert captured_frames[0]["response"]["requestId"] == "upgrade-1"
+            assert captured_frames[0]["response"]["body"] is True
+            assert captured_frames[1] == large_payload
+            await listener.close()
+
+    async def test_streaming_or_stale_control_response_without_rendezvous_address_fails_cleanly(self):
+        """Responses that require rendezvous upgrade fail clearly when the request has no rendezvous URL."""
+        listener = HybridConnectionListener(self.address, self.token_provider)
+
+        # 1. Incremental streaming (>= 64 KiB or explicit flush_async) requires a rendezvous address
+        async def streaming_handler(ctx):
+            ctx.response.output_stream.write(b"chunk-1")
+            await ctx.response.output_stream.flush_async()
+
+        listener.request_handler = streaming_handler
+        active_ws = AsyncMock()
+        listener._websocket = active_ws
+        listener._is_online = True
+
+        with pytest.raises(ConnectionError, match="Streaming requires a rendezvous address"):
+            await listener._handle_control_request(
+                {"id": "no-rv-stream", "method": "GET", "requestTarget": "/events"},
+                b"",
+                control_websocket=active_ws,
+            )
+
+        # 2. If the control socket reconnected mid-request and there is no rendezvous URL,
+        # the listener refuses to send the stale response over the replacement control socket.
+        replacement_ws = AsyncMock()
+
+        def handler_during_reconnect(ctx):
+            listener._websocket = replacement_ws
+            ctx.response.output_stream.write(b"small-body")
+
+        listener.request_handler = handler_during_reconnect
+        with pytest.raises(ConnectionError, match="no usable control channel or rendezvous address"):
+            await listener._handle_control_request(
+                {"id": "req-stale", "method": "GET", "requestTarget": "/stale"},
+                b"",
+                control_websocket=active_ws,
+            )
+        replacement_ws.send.assert_not_awaited()
+        await listener.close()
+
+

@@ -153,3 +153,61 @@ class TestCreateConnection:
         url = connect.call_args.args[0]
         assert f"sb-hc-id={tracking_id}" in url
         assert stream.tracking_id == tracking_id
+
+    @pytest.mark.asyncio
+    async def test_create_connection_rejects_duplicate_subprotocol_specification(self):
+        """Passing subprotocols both via request_headers and the subprotocols kwarg raises ValueError."""
+        client = HybridConnectionClient("sb://contoso.servicebus.windows.net/hc1")
+
+        with pytest.raises(ValueError, match="Specify subprotocols only once"):
+            await client.create_connection(
+                request_headers={"Sec-WebSocket-Protocol": "chat"},
+                subprotocols=["chat"],
+            )
+
+    @pytest.mark.asyncio
+    async def test_create_connection_wraps_handshake_and_timeout_failures_as_relay_errors(self):
+        """Handshake rejections and open timeouts surface as structured RelayError subclasses."""
+        from websockets.datastructures import Headers
+        from websockets.exceptions import InvalidStatus
+        from websockets.http11 import Response
+        from hybrid_connection.errors import AuthorizationError, RelayTimeoutError
+        from hybrid_connection.options import TransportOptions
+
+        client = HybridConnectionClient(
+            "sb://contoso.servicebus.windows.net/hc1",
+            transport=TransportOptions(open_timeout=0.05),
+        )
+
+        # 1. HTTP 401 from listener accept_handler / Relay auth -> AuthorizationError
+        rejected = InvalidStatus(Response(401, "Unauthorized sender", Headers()))
+        with patch(
+            "hybrid_connection.client.websockets.connect",
+            new=AsyncMock(side_effect=rejected),
+        ):
+            with pytest.raises(AuthorizationError) as auth_exc:
+                await client.create_connection(hc_id="sender-trace-1")
+        assert auth_exc.value.status_code == 401
+        assert auth_exc.value.tracking_id == "sender-trace-1"
+        assert auth_exc.value.is_transient is False
+
+        # 2. Expired preissued SAS raises AuthorizationError directly without double wrapping
+        from hybrid_connection.token_provider import SecurityToken
+        expired_provider = MagicMock()
+        expired_provider.get_token_async = AsyncMock(
+            return_value=SecurityToken("SharedAccessSignature expired", 1.0, "sb://contoso/hc1")
+        )
+        expired_client = HybridConnectionClient("sb://contoso.servicebus.windows.net/hc1", expired_provider)
+        with pytest.raises(AuthorizationError, match="expired"):
+            await expired_client.create_connection()
+
+        # 3. Stalled handshake -> RelayTimeoutError
+        async def stalled_connect(*_args, **_kwargs):
+            import asyncio
+            await asyncio.Event().wait()
+
+        with patch("hybrid_connection.client.websockets.connect", side_effect=stalled_connect):
+            with pytest.raises(RelayTimeoutError) as timeout_exc:
+                await client.create_connection(hc_id="sender-trace-2")
+        assert timeout_exc.value.tracking_id == "sender-trace-2"
+

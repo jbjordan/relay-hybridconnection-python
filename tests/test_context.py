@@ -519,3 +519,162 @@ class TestRelayedHttpListenerContext:
         assert context.request.url == "/api/resource"
         assert context.request.headers == headers
         assert context.request.read_body() == body
+        assert context.rendezvous_address is None
+
+        upgraded_ctx = RelayedHttpListenerContext(
+            request, rendezvous_address="wss://contoso.servicebus.windows.net/$hc/hc1?sb-hc-action=request"
+        )
+        assert upgraded_ctx.rendezvous_address.startswith("wss://")
+
+
+class TestStreamingAndHeaderGuards:
+    """Tests for ResponseHeaders, streaming RequestBody, iter_body, and ResponseWriter."""
+
+    @pytest.mark.asyncio
+    async def test_response_headers_dictionary_operations_and_immutability_after_start(self):
+        """ResponseHeaders supports case-insensitive del/len/copy until transmission starts."""
+        flushed = []
+
+        async def record_flush(resp):
+            flushed.append(resp.output_stream.take())
+
+        response = RelayedHttpListenerResponse(flush_callback=record_flush)
+        response.headers["X-Trace-Id"] = "abc"
+        response.headers["Content-Type"] = "text/plain"
+
+        assert len(response.headers) == 2
+        assert response.headers["x-trace-id"] == "abc"
+        assert response.headers.copy() == {"X-Trace-Id": "abc", "Content-Type": "text/plain"}
+
+        del response.headers["X-TRACE-ID"]
+        assert len(response.headers) == 1
+        assert "X-Trace-Id" not in response.headers.copy()
+
+        # Once a chunk is flushed to the wire, headers and status are frozen
+        response.output_stream.write(b"first chunk")
+        await response.output_stream.flush_async()
+        assert response.has_started is True
+        assert flushed == [b"first chunk"]
+
+        with pytest.raises(RuntimeError, match="Cannot modify response headers after transmission"):
+            response.headers["X-Late"] = "blocked"
+        with pytest.raises(RuntimeError, match="Cannot modify response headers after transmission"):
+            del response.headers["Content-Type"]
+        with pytest.raises(RuntimeError, match="Cannot modify response"):
+            response.status_code = 201
+        with pytest.raises(RuntimeError, match="Cannot modify response"):
+            response.status_description = "Created"
+        with pytest.raises(RuntimeError, match="Cannot modify response"):
+            response.set_header("X-Another", "blocked")
+
+    def test_status_description_explicit_clear_and_unlisted_status_code(self):
+        """Clearing status_description to None keeps it empty across status_code updates."""
+        response = RelayedHttpListenerResponse()
+        response.status_code = 299
+        assert response.status_description == ""
+
+        response.status_description = None
+        assert response.status_description == ""
+        response.status_code = 404
+        assert response.status_description == ""
+
+    @pytest.mark.asyncio
+    async def test_flush_failure_marks_response_failed_and_blocks_further_writes(self):
+        """A failed flush records response.failure and prevents further writes or flushes."""
+        import asyncio
+
+        async def broken_flush(_resp):
+            raise OSError("rendezvous broken")
+
+        response = RelayedHttpListenerResponse(flush_callback=broken_flush, flush_interval=0.01)
+        response.output_stream.write(b"trigger timer")
+        await asyncio.sleep(0.05)
+
+        assert isinstance(response.failure, OSError)
+        with pytest.raises(OSError, match="rendezvous broken"):
+            await response.flush()
+        with pytest.raises(RuntimeError, match="Response is closed or failed"):
+            response.output_stream.write(b"more")
+
+        closed_response = RelayedHttpListenerResponse()
+        await closed_response.close()
+        with pytest.raises(RuntimeError, match="Response is closed"):
+            await closed_response.flush()
+
+    @pytest.mark.asyncio
+    async def test_iter_body_chunks_buffered_and_streaming_requests(self):
+        """iter_body yields bounded chunks for both buffered and streaming HTTP requests."""
+        from types import SimpleNamespace
+        from hybrid_connection.http_stream import RequestBody
+
+        buffered = RelayedHttpListenerRequest("POST", "/upload", body=b"abcdefgh")
+        with pytest.raises(ValueError, match="chunk_size must be positive"):
+            await anext(buffered.iter_body(chunk_size=0))
+
+        chunks = [part async for part in buffered.iter_body(chunk_size=3)]
+        assert chunks == [b"abc", b"def", b"gh"]
+
+        async def stream_fragments():
+            yield b"hello "
+            yield b"world"
+
+        stream_body = RequestBody(SimpleNamespace(recv_streaming=stream_fragments), limit=1024, timeout=1.0)
+        streaming_req = RelayedHttpListenerRequest("POST", "/stream", body_stream=stream_body)
+
+        assert streaming_req.content_length is None
+        with pytest.raises(RuntimeError, match="Streaming request"):
+            streaming_req.read_body()
+
+        streamed_chunks = [part async for part in streaming_req.iter_body(chunk_size=4)]
+        assert streamed_chunks == [b"hell", b"o ", b"worl", b"d"]
+
+    @pytest.mark.asyncio
+    async def test_request_body_zero_read_non_binary_frame_and_sticky_limit_error(self):
+        """RequestBody handles read(0), rejects text frames, and keeps 413 state sticky."""
+        from types import SimpleNamespace
+        from hybrid_connection.errors import ProtocolError
+        from hybrid_connection.http_stream import RequestBody
+
+        async def text_fragments():
+            yield "unexpected text frame"
+
+        bad_body = RequestBody(SimpleNamespace(recv_streaming=text_fragments), limit=1024, timeout=1.0)
+        assert await bad_body.read(0) == b""
+        with pytest.raises(ProtocolError, match="Expected a binary HTTP body"):
+            await bad_body.read(16)
+
+        async def oversized_fragments():
+            yield b"12345"
+
+        limited_body = RequestBody(SimpleNamespace(recv_streaming=oversized_fragments), limit=3, timeout=1.0)
+        with pytest.raises(ProtocolError) as first_err:
+            await limited_body.read(10)
+        assert first_err.value.status_code == 413
+        assert limited_body.exceeded_limit is True
+
+        # Subsequent reads fail immediately with the same 413 ProtocolError
+        with pytest.raises(ProtocolError) as repeat_err:
+            await limited_body.read(10)
+        assert repeat_err.value.status_code == 413
+
+    @pytest.mark.asyncio
+    async def test_response_writer_surfaces_premature_sender_exit_and_transport_error(self):
+        """ResponseWriter raises ConnectionError if send() exits early without consuming chunks."""
+        from types import SimpleNamespace
+        from hybrid_connection.http_stream import ResponseWriter
+
+        async def premature_send(_iterable):
+            return
+
+        writer = ResponseWriter(SimpleNamespace(send=premature_send), timeout=1.0)
+        with pytest.raises(ConnectionError, match="sender stopped unexpectedly"):
+            await writer.write(b"chunk")
+
+        async def failing_send(iterable):
+            async for _ in iterable:
+                raise OSError("socket write failed")
+
+        failing_writer = ResponseWriter(SimpleNamespace(send=failing_send), timeout=1.0)
+        with pytest.raises(OSError, match="socket write failed"):
+            await failing_writer.write(b"chunk")
+

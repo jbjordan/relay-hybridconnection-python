@@ -261,5 +261,167 @@ class TestConnectionStringBuilderParsing:
         assert builder.shared_access_key == self.sas_key_value
 
 
+class TestConnectionStringAuthenticationAndTimeouts:
+    """Tests for OperationTimeout, Managed Identity, SAS tokens, and conflicting auth modes."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        self.endpoint = "sb://contoso.servicebus.windows.net/"
+        self.entity_path = "hc1"
+        self.sas_key_name = "RootManageSharedAccessKey"
+        self.sas_key_value = generate_random_sas_key()
+
+    @pytest.mark.parametrize(
+        "raw_timeout,expected_seconds",
+        [
+            ("45", 45.0),
+            ("12.5", 12.5),
+            ("00:01:30", 90.0),
+            ("01:02:03.5", 3723.5),
+        ],
+    )
+    def test_operation_timeout_parses_seconds_and_hh_mm_ss(self, raw_timeout, expected_seconds):
+        """OperationTimeout supports both numeric seconds and .NET HH:MM:SS TimeSpan strings."""
+        conn_str = (
+            f"Endpoint={self.endpoint};EntityPath={self.entity_path};"
+            f"OperationTimeout={raw_timeout}"
+        )
+
+        builder = RelayConnectionStringBuilder(conn_str)
+
+        assert builder.operation_timeout == pytest.approx(expected_seconds)
+
+    @pytest.mark.parametrize(
+        "bad_timeout",
+        [
+            "0",
+            "-5",
+            "nan",
+            "inf",
+            "01:30",
+            "01:02:03:04",
+            "00:60:00",
+            "00:00:60",
+            "-01:00:00",
+            "not-a-duration",
+        ],
+    )
+    def test_invalid_operation_timeout_raises_value_error(self, bad_timeout):
+        """Zero, negative, non-finite, or malformed OperationTimeout values are rejected."""
+        conn_str = f"Endpoint={self.endpoint};OperationTimeout={bad_timeout}"
+
+        with pytest.raises(ValueError, match="OperationTimeout must be positive seconds or HH:MM:SS"):
+            RelayConnectionStringBuilder(conn_str)
+
+    def test_operation_timeout_applies_to_client_and_listener_transport_defaults(self):
+        """When TransportOptions is not passed explicitly, OperationTimeout configures open/write timeouts."""
+        from hybrid_connection import HybridConnectionClient, HybridConnectionListener
+
+        conn_str = (
+            f"Endpoint={self.endpoint};EntityPath={self.entity_path};"
+            f"SharedAccessKeyName={self.sas_key_name};SharedAccessKey={self.sas_key_value};"
+            "OperationTimeout=00:00:15"
+        )
+
+        client = HybridConnectionClient.from_connection_string(conn_str)
+        listener = HybridConnectionListener.from_connection_string(conn_str)
+
+        assert client.transport.open_timeout == 15.0
+        assert client.transport.write_timeout == 15.0
+        assert listener.transport.open_timeout == 15.0
+        assert listener.transport.write_timeout == 15.0
+
+    def test_conflicting_auth_modes_in_connection_string_are_rejected(self):
+        """Combining SharedAccessKey with SharedAccessSignature or Managed Identity raises ValueError."""
+        sas = "SharedAccessSignature sr=sb%3A%2F%2Fcontoso.servicebus.windows.net%2Fhc1&sig=abc&se=9999999999&skn=k"
+
+        with pytest.raises(ValueError, match="Specify only one authentication method"):
+            RelayConnectionStringBuilder(
+                f"Endpoint={self.endpoint};"
+                f"SharedAccessKeyName={self.sas_key_name};SharedAccessKey={self.sas_key_value};"
+                f"SharedAccessSignature={sas}"
+            )
+
+        with pytest.raises(ValueError, match="Specify only one authentication method"):
+            RelayConnectionStringBuilder(
+                f"Endpoint={self.endpoint};"
+                f"SharedAccessKeyName={self.sas_key_name};SharedAccessKey={self.sas_key_value};"
+                "Authentication=Managed Identity"
+            )
+
+        # Also enforced when mutating builder properties before str() serialization
+        builder = RelayConnectionStringBuilder()
+        builder.endpoint = self.endpoint
+        builder.shared_access_key_name = self.sas_key_name
+        builder.shared_access_key = self.sas_key_value
+        builder.authentication = "Managed Identity"
+        with pytest.raises(ValueError, match="Specify only one authentication method"):
+            str(builder)
+
+    def test_unsupported_authentication_mode_raises(self):
+        """Only 'Managed Identity' is accepted for the Authentication connection string key."""
+        with pytest.raises(ValueError, match="Authentication must be Managed Identity"):
+            RelayConnectionStringBuilder(f"Endpoint={self.endpoint};Authentication=SharedKey")
+
+    def test_managed_identity_requires_explicit_async_credential_and_rejects_sas_mix(self):
+        """Managed Identity connection strings require passing an async credential object."""
+        from types import SimpleNamespace
+        from hybrid_connection.token_provider import AzureIdentityTokenProvider
+
+        builder = RelayConnectionStringBuilder(
+            f"Endpoint={self.endpoint};EntityPath={self.entity_path};"
+            "Authentication=Managed Identity;OperationTimeout=25"
+        )
+        serialized = str(builder)
+        assert "Authentication=Managed Identity" in serialized
+        assert "OperationTimeout=25.0" in serialized
+
+        with pytest.raises(ValueError, match="Managed Identity requires an explicitly supplied async credential"):
+            builder.create_token_provider()
+
+        fake_credential = SimpleNamespace(get_token=lambda scope: None)
+        provider = builder.create_token_provider(credential=fake_credential)
+        assert isinstance(provider, AzureIdentityTokenProvider)
+        assert provider.credential is fake_credential
+
+        # Passing an Azure credential alongside SAS settings in the connection string is rejected
+        sas_builder = RelayConnectionStringBuilder(
+            f"Endpoint={self.endpoint};SharedAccessKeyName={self.sas_key_name};"
+            f"SharedAccessKey={self.sas_key_value}"
+        )
+        with pytest.raises(ValueError, match="Do not combine an Azure credential with SAS"):
+            sas_builder.create_token_provider(credential=fake_credential)
+
+    def test_preissued_sas_round_trips_through_builder_str(self):
+        """A builder configured with SharedAccessSignature serializes it cleanly."""
+        sas = "SharedAccessSignature sr=sb%3A%2F%2Fcontoso.servicebus.windows.net%2Fhc1&sig=abc&se=9999999999&skn=k"
+        builder = RelayConnectionStringBuilder(f"Endpoint={self.endpoint};SharedAccessSignature={sas}")
+
+        assert f"SharedAccessSignature={sas}" in str(builder)
+
+    @pytest.mark.parametrize(
+        "bad_conn_str,expected_message",
+        [
+            ("Endpoint=sb://contoso.servicebus.windows.net/;MalformedSegment", "missing '='"),
+            ("Endpoint=ftp://contoso.servicebus.windows.net/", "Invalid Relay endpoint"),
+            ("Endpoint=sb://user:pass@contoso.servicebus.windows.net/", "Invalid Relay endpoint"),
+            ("Endpoint=sb://contoso.servicebus.windows.net/?query=1", "Invalid Relay endpoint"),
+            ("Endpoint=sb://contoso.servicebus.windows.net/#frag", "Invalid Relay endpoint"),
+        ],
+    )
+    def test_component_and_endpoint_validation_errors(self, bad_conn_str, expected_message):
+        """Malformed key/value segments and unsupported endpoint URL components raise ValueError."""
+        with pytest.raises(ValueError, match=expected_message):
+            RelayConnectionStringBuilder(bad_conn_str)
+
+    def test_host_name_when_unset_and_endpoint_setter_validation(self):
+        """host_name is None before endpoint is set, and endpoint setter validates URLs."""
+        builder = RelayConnectionStringBuilder()
+        assert builder.host_name is None
+
+        with pytest.raises(ValueError, match="Invalid Relay endpoint"):
+            builder.endpoint = "ftp://invalid.example.com/"
+
+
 # Allow ArgumentError as an alias for tests (not used in current implementation)
 ArgumentError = Exception

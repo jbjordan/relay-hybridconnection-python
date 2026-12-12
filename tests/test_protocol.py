@@ -461,3 +461,106 @@ class TestMessageTypeChecking:
         assert ProtocolHandler.is_binary_message(123) is False
         assert ProtocolHandler.is_binary_message(None) is False
         assert ProtocolHandler.is_binary_message("string") is False
+
+
+class TestProtocolValidationGuardsAndErrorMapping:
+    """Tests for header/status/envelope validation guards and HTTP error classification."""
+
+    def test_control_channel_url_preserves_query_and_appends_hc_id(self):
+        """build_control_channel_url uses '&' when path has a query and appends sb-hc-id."""
+        url = ProtocolHandler.build_control_channel_url(
+            "contoso.servicebus.windows.net",
+            "hc1?version=2",
+            "sas-token",
+            hc_id="listener-uuid-1",
+        )
+
+        assert url == (
+            "wss://contoso.servicebus.windows.net/$hc/hc1?version=2"
+            "&sb-hc-action=listen&sb-hc-token=sas-token&sb-hc-id=listener-uuid-1"
+        )
+
+    @pytest.mark.parametrize(
+        "bad_headers,expected_message",
+        [
+            ({"Invalid Header Name": "value"}, "Invalid HTTP header name"),
+            ({"": "value"}, "Invalid HTTP header name"),
+            ({"X-Control": "bad\x7fvalue"}, "Invalid HTTP header value"),
+        ],
+    )
+    def test_validate_headers_rejects_malformed_names_and_control_chars(
+        self, bad_headers, expected_message
+    ):
+        """Header names must be valid HTTP tokens and values cannot contain control characters."""
+        from hybrid_connection.protocol import validate_headers
+
+        with pytest.raises(ValueError, match=expected_message):
+            validate_headers(bad_headers)
+
+    @pytest.mark.parametrize("bad_description", [None, 200, "Bad\r\nDescription", "NonAscii\x80"])
+    def test_validate_status_rejects_invalid_reason_phrases(self, bad_description):
+        """HTTP status descriptions must be printable ASCII strings."""
+        from hybrid_connection.protocol import validate_status
+
+        with pytest.raises(ValueError, match="Invalid HTTP status description"):
+            validate_status(200, bad_description)
+
+    @pytest.mark.parametrize(
+        "request_payload,expected_message",
+        [
+            ({"address": ""}, "Request rendezvous 'address' must be a non-empty string"),
+            ({"address": 123}, "Request rendezvous 'address' must be a non-empty string"),
+            (
+                {"id": "req-1", "method": "CONNECT", "requestTarget": "example.com:443"},
+                "Relay does not support HTTP CONNECT",
+            ),
+        ],
+    )
+    def test_parse_control_message_rejects_empty_rendezvous_address_and_http_connect(
+        self, request_payload, expected_message
+    ):
+        """Invalid rendezvous addresses and unsupported HTTP CONNECT requests raise ValueError."""
+        with pytest.raises(ValueError, match=expected_message):
+            ProtocolHandler.parse_control_message(json.dumps({"request": request_payload}))
+
+    def test_parse_control_message_classifies_non_object_json_as_unknown(self):
+        """Valid JSON primitives or arrays that are not control objects return kind='unknown'."""
+        parsed = ProtocolHandler.parse_control_message(json.dumps(["unexpected", "array"]))
+
+        assert parsed == {"kind": "unknown", "raw": ["unexpected", "array"]}
+
+    def test_build_response_message_validates_request_id_and_serialized_size(self):
+        """Empty requestIds and JSON-escaped envelopes exceeding 32 KiB are rejected."""
+        with pytest.raises(ValueError, match="Response requestId must be a non-empty string"):
+            ProtocolHandler.build_response_message("", 200, "OK")
+
+        # Raw header bytes (~20 KiB) fit under 32 KiB, but JSON quote escaping doubles
+        # the serialized wire message past the 32 KiB control-frame limit.
+        quote_heavy_headers = {"X-Quotes": '"' * 20000}
+        with pytest.raises(ValueError, match="Encoded response metadata exceeds 32 KiB"):
+            ProtocolHandler.build_response_message("req-1", 200, "OK", headers=quote_heavy_headers)
+
+    @pytest.mark.parametrize(
+        "status_code,expected_transient",
+        [
+            (500, True),
+            (502, True),
+            (400, False),
+            (405, False),
+        ],
+    )
+    def test_relay_error_classifies_generic_5xx_as_transient_and_4xx_as_permanent(
+        self, status_code, expected_transient
+    ):
+        """Generic 5xx HTTP failures are retryable whereas generic 4xx responses are permanent."""
+        from hybrid_connection.errors import RelayError, RelayTimeoutError, relay_error
+
+        err = relay_error(RuntimeError("HTTP failure"), status_code=status_code)
+        assert isinstance(err, RelayError)
+        assert err.status_code == status_code
+        assert err.is_transient is expected_transient
+
+        timeout_err = relay_error(RuntimeError("Gateway timeout"), status_code=504)
+        assert isinstance(timeout_err, RelayTimeoutError)
+        assert timeout_err.is_transient is True
+

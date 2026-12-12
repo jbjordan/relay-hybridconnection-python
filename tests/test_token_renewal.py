@@ -239,3 +239,126 @@ async def test_token_renewal_uses_correct_audience():
             assert first_call_audience == address
             
             await listener.close()
+
+
+@pytest.mark.asyncio
+async def test_token_renewal_control_channel_loss_triggers_reconnection():
+    """If sending renewToken fails because the control socket dropped, the listener reconnects."""
+    now = 1_700_000_000.0
+    provider = TokenProvider("key", "dGVzdGtleQ==", token_validity_seconds=40)
+    listener = HybridConnectionListener("sb://test.servicebus.windows.net/mypath", provider)
+
+    with patch("hybrid_connection.token_provider.time.time", return_value=now):
+        listener._current_token = provider.get_token("sb://test.servicebus.windows.net/mypath")
+
+    ws = AsyncMock()
+    ws.send = AsyncMock(side_effect=OSError("control socket reset during renewToken"))
+    listener._websocket = ws
+    listener._is_online = True
+    listener._should_reconnect = False  # Keep test deterministic without spawning background reconnect loop
+
+    offline_events = []
+    listener.on_offline = lambda: offline_events.append(True)
+
+    # Advance past the 50% renewal threshold (25s elapsed of 40s validity -> 15s left <= 20s threshold)
+    with patch("hybrid_connection.token_provider.time.time", return_value=now + 25.0):
+        await listener._token_renewal_loop()
+
+    assert listener.is_online is False
+    assert offline_events == [True]
+    assert listener.last_error is not None
+    assert "control socket reset" in str(listener.last_error)
+
+
+@pytest.mark.asyncio
+async def test_non_transient_pre_expiry_renewal_failure_backs_off_until_token_expires():
+    """A permanent credential failure before token expiry waits out remaining validity before disconnecting."""
+    from types import SimpleNamespace
+    from hybrid_connection.errors import AuthorizationError
+    from hybrid_connection.token_provider import AzureIdentityTokenProvider
+
+    now = 1_700_000_000.0
+    current_time = {"value": now + 25.0}  # 15s remaining out of 40s validity
+
+    revoked_credential = SimpleNamespace(
+        get_token=AsyncMock(side_effect=AuthorizationError("RBAC role removed", is_transient=False))
+    )
+    listener = HybridConnectionListener(
+        "sb://test.servicebus.windows.net/mypath",
+        AzureIdentityTokenProvider(revoked_credential),
+    )
+    listener._current_token = SecurityToken("initial-jwt", now + 40.0, "https://relay.azure.net/")
+    listener._token_lifetime = 40.0
+    listener._websocket = AsyncMock()
+    listener._is_online = True
+    listener._should_reconnect = False
+
+    recorded_sleeps = []
+
+    async def advance_to_expiry(delay):
+        recorded_sleeps.append(delay)
+        # Once the backoff sleep finishes, the initial token has now expired
+        current_time["value"] = now + 41.0
+
+    with (
+        patch("hybrid_connection.token_provider.time.time", side_effect=lambda: current_time["value"]),
+        patch("hybrid_connection.listener.asyncio.sleep", side_effect=advance_to_expiry),
+    ):
+        await listener._token_renewal_loop()
+
+    # First attempt failed pre-expiry -> backed off for the 15s remaining token validity;
+    # second attempt ran after expiry -> disconnected cleanly with AuthorizationError.
+    assert recorded_sleeps == [pytest.approx(15.0)]
+    assert listener.is_online is False
+    assert isinstance(listener.last_error, AuthorizationError)
+    assert listener.last_error.is_transient is False
+
+
+@pytest.mark.asyncio
+async def test_transient_token_acquisition_failure_retries_with_backoff_and_recovers():
+    """A temporary network error fetching a new token retries with RetryPolicy backoff and renews."""
+    import json
+    from types import SimpleNamespace
+    from hybrid_connection.options import RetryPolicy
+    from hybrid_connection.token_provider import AzureIdentityTokenProvider
+
+    now = 1_700_000_000.0
+    current_time = {"value": now + 25.0}
+
+    flaky_credential = SimpleNamespace(
+        get_token=AsyncMock(
+            side_effect=[
+                OSError("temporary IMDS timeout"),
+                SimpleNamespace(token="recovered-jwt", expires_on=now + 3600.0),
+            ]
+        )
+    )
+    listener = HybridConnectionListener(
+        "sb://test.servicebus.windows.net/mypath",
+        AzureIdentityTokenProvider(flaky_credential),
+        retry_policy=RetryPolicy(initial_delay=2.0, max_delay=10.0, jitter=0.0),
+    )
+    listener._current_token = SecurityToken("initial-jwt", now + 40.0, "https://relay.azure.net/")
+    listener._token_lifetime = 40.0
+    ws = AsyncMock()
+    listener._websocket = ws
+    listener._is_online = True
+
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) >= 2:
+            listener._is_online = False
+
+    with (
+        patch("hybrid_connection.token_provider.time.time", side_effect=lambda: current_time["value"]),
+        patch("hybrid_connection.listener.asyncio.sleep", side_effect=fake_sleep),
+    ):
+        await listener._token_renewal_loop()
+
+    assert sleeps[0] == pytest.approx(2.0)
+    ws.send.assert_awaited_once()
+    renewed_payload = json.loads(ws.send.call_args.args[0])
+    assert renewed_payload["renewToken"]["token"] == "recovered-jwt"
+
