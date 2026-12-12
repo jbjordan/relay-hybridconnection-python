@@ -21,9 +21,9 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import websockets
 
-from src.hybrid_connection.client import HybridConnectionClient
-from src.hybrid_connection.listener import HybridConnectionListener
-from src.hybrid_connection.token_provider import TokenProvider
+from hybrid_connection.client import HybridConnectionClient
+from hybrid_connection.listener import HybridConnectionListener
+from hybrid_connection.token_provider import TokenProvider
 
 
 def _random_sas_key(length: int = 44) -> str:
@@ -176,7 +176,7 @@ def _make_listener(fake_relay: FakeRelay) -> HybridConnectionListener:
         f"sb://{fake_relay.namespace}/hc1", provider
     )
     # Override the protocol URL builder to use ws:// for the loopback test.
-    from src.hybrid_connection.protocol import ProtocolHandler
+    from hybrid_connection.protocol import ProtocolHandler
     original_build = ProtocolHandler.build_control_channel_url
 
     def _ws(namespace, path, token):

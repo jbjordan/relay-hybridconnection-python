@@ -3,8 +3,8 @@
 import pytest
 import asyncio
 from unittest.mock import Mock, AsyncMock, patch, MagicMock
-from src.hybrid_connection.listener import HybridConnectionListener
-from src.hybrid_connection.token_provider import TokenProvider, SecurityToken
+from hybrid_connection.listener import HybridConnectionListener
+from hybrid_connection.token_provider import TokenProvider, SecurityToken
 
 
 @pytest.mark.asyncio
@@ -14,7 +14,7 @@ async def test_token_renewal_task_started_on_open():
                                        TokenProvider("key", "dGVzdGtleQ==", token_validity_seconds=3600))
     
     # Mock the WebSocket connection
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         # First recv returns accept, subsequent ones hang forever (simulating waiting for messages)
         mock_ws.recv = AsyncMock(side_effect=[
@@ -41,7 +41,7 @@ async def test_token_renewal_task_cancelled_on_close():
                                        TokenProvider("key", "dGVzdGtleQ=="))
     
     # Mock the WebSocket connection
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         mock_ws.recv = AsyncMock(side_effect=[
             '{"type":"accept"}',
@@ -72,7 +72,7 @@ async def test_token_renewal_sends_renew_message():
     listener = HybridConnectionListener("sb://test.servicebus.windows.net/path", token_provider)
     
     # Mock the WebSocket connection
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         mock_ws.recv = AsyncMock(side_effect=[
             '{"type":"accept"}',
@@ -88,7 +88,7 @@ async def test_token_renewal_sends_renew_message():
         assert listener._token_renewal_task is not None
         
         # Verify protocol handler can build renewal messages
-        from src.hybrid_connection.protocol import ProtocolHandler
+        from hybrid_connection.protocol import ProtocolHandler
         handler = ProtocolHandler()
         renewal_msg = handler.build_renew_token_message("test-token")
         assert 'renewToken' in renewal_msg
@@ -105,7 +105,7 @@ async def test_token_renewal_updates_current_token():
     listener = HybridConnectionListener("sb://test.servicebus.windows.net/path", token_provider)
     
     # Mock the WebSocket connection
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         mock_ws.recv = AsyncMock(side_effect=[
             '{"type":"accept"}',
@@ -147,7 +147,7 @@ async def test_token_renewal_handles_failure_gracefully():
     listener = HybridConnectionListener("sb://test.servicebus.windows.net/path", token_provider)
     
     # Mock WebSocket that fails on send
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         mock_ws.recv = AsyncMock(side_effect=[
             '{"type":"accept"}',
@@ -181,7 +181,7 @@ async def test_token_renewal_threshold_calculation():
         mock_time.return_value = 1000.0
         
         # Mock the WebSocket connection
-        with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+        with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
             mock_ws = AsyncMock()
             mock_ws.recv = AsyncMock(side_effect=[
                 '{"type":"accept"}',
@@ -219,7 +219,7 @@ async def test_token_renewal_uses_correct_audience():
     listener = HybridConnectionListener(address, token_provider)
     
     # Mock the WebSocket connection
-    with patch('src.hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
+    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
         mock_ws = AsyncMock()
         mock_ws.recv = AsyncMock(side_effect=[
             '{"type":"accept"}',

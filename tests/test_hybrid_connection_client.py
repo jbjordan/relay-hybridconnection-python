@@ -8,8 +8,8 @@ from uuid import uuid4
 
 import pytest
 
-from src.hybrid_connection.client import HybridConnectionClient
-from src.hybrid_connection.token_provider import TokenProvider
+from hybrid_connection.client import HybridConnectionClient
+from hybrid_connection.token_provider import TokenProvider
 
 
 def _random_sas_key(length: int = 44) -> str:
@@ -90,7 +90,7 @@ class TestCreateConnection:
         fake_ws.close = AsyncMock()
 
         with patch(
-            "src.hybrid_connection.client.websockets.connect",
+            "hybrid_connection.client.websockets.connect",
             new=AsyncMock(return_value=fake_ws),
         ) as connect:
             stream = await client.create_connection()
@@ -112,7 +112,7 @@ class TestCreateConnection:
 
         fake_ws = MagicMock()
         with patch(
-            "src.hybrid_connection.client.websockets.connect",
+            "hybrid_connection.client.websockets.connect",
             new=AsyncMock(return_value=fake_ws),
         ) as connect:
             await client.create_connection()
@@ -126,7 +126,7 @@ class TestCreateConnection:
         client = HybridConnectionClient("sb://contoso.servicebus.windows.net/hc1")
 
         with patch(
-            "src.hybrid_connection.client.websockets.connect",
+            "hybrid_connection.client.websockets.connect",
             new=AsyncMock(return_value=MagicMock()),
         ) as connect:
             await client.create_connection(
@@ -145,7 +145,7 @@ class TestCreateConnection:
         tracking_id = str(uuid4())
 
         with patch(
-            "src.hybrid_connection.client.websockets.connect",
+            "hybrid_connection.client.websockets.connect",
             new=AsyncMock(return_value=MagicMock()),
         ) as connect:
             stream = await client.create_connection(hc_id=tracking_id)

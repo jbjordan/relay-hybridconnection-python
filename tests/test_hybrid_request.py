@@ -17,9 +17,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from websockets.exceptions import ConnectionClosedOK
 
-from src.hybrid_connection.listener import HybridConnectionListener
-from src.hybrid_connection.token_provider import TokenProvider
-from src.hybrid_connection.protocol import CONTROL_CHANNEL_MAX_BODY_SIZE
+from hybrid_connection.listener import HybridConnectionListener
+from hybrid_connection.token_provider import TokenProvider
+from hybrid_connection.protocol import CONTROL_CHANNEL_MAX_BODY_SIZE
 
 
 def _random_sas_key(length: int = 44) -> str:
@@ -144,7 +144,7 @@ class TestSmallRequestLargeResponse:
         rendezvous_ws.recv = AsyncMock(side_effect=ConnectionClosedOK(None, None))
 
         with patch(
-            "src.hybrid_connection.listener.websockets.connect",
+            "hybrid_connection.listener.websockets.connect",
             new=AsyncMock(return_value=rendezvous_ws),
         ) as connect:
             await listener._handle_control_request(
@@ -377,7 +377,7 @@ class TestRendezvousRequestPointer:
         )
 
         with patch(
-            "src.hybrid_connection.listener.websockets.connect",
+            "hybrid_connection.listener.websockets.connect",
             new=AsyncMock(return_value=rendezvous_ws),
         ):
             await listener._handle_rendezvous_request(
@@ -415,7 +415,7 @@ class TestControlChannelLimitBoundary:
         listener.request_handler = handler
 
         with patch(
-            "src.hybrid_connection.listener.websockets.connect",
+            "hybrid_connection.listener.websockets.connect",
             new=AsyncMock(),
         ) as connect:
             await listener._handle_control_request(
@@ -554,7 +554,7 @@ async def test_response_upgrade_serves_followup_requests():
         ]
     )
     with patch(
-        "src.hybrid_connection.listener.websockets.connect",
+        "hybrid_connection.listener.websockets.connect",
         new=AsyncMock(return_value=rendezvous),
     ):
         await listener._handle_control_request(
@@ -593,7 +593,7 @@ async def test_response_close_does_not_wait_for_rendezvous_peer():
 
     listener.request_handler = handler
     with patch(
-        "src.hybrid_connection.listener.websockets.connect",
+        "hybrid_connection.listener.websockets.connect",
         new=AsyncMock(return_value=rendezvous),
     ):
         try:

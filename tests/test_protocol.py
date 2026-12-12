@@ -10,7 +10,7 @@ Tests the WebSocket protocol handling including:
 
 import pytest
 import json
-from src.hybrid_connection.protocol import ProtocolHandler
+from hybrid_connection.protocol import ProtocolHandler
 
 
 class TestBuildControlChannelUrl:

@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from src.hybrid_connection.protocol import (
+from hybrid_connection.protocol import (
     CONTROL_CHANNEL_MAX_BODY_SIZE,
     MESSAGE_KIND_ACCEPT,
     MESSAGE_KIND_REQUEST,

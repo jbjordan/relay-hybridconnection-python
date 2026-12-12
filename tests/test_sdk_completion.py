@@ -10,14 +10,24 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 import websockets
 from websockets.datastructures import Headers
-from websockets.exceptions import InvalidStatus, ConnectionClosedError
+from websockets.exceptions import (
+    ConnectionClosedError,
+    InvalidMessage,
+    InvalidParameterName,
+    InvalidProxy,
+    InvalidProxyMessage,
+    InvalidStatus,
+    InvalidURI,
+    InvalidUpgrade,
+)
 from websockets.frames import Close
 from websockets.http11 import Response
 
 from hybrid_connection import (
     HybridConnectionClient, HybridConnectionListener, HybridConnectionStream,
-    TokenProvider, TransportOptions, ListenerLimits, RetryPolicy,
-    RelayError, AuthorizationError, EndpointNotFoundError,
+    TokenProvider, SasTokenProvider, AzureIdentityTokenProvider,
+    TransportOptions, ListenerLimits, RetryPolicy,
+    RelayError, AuthorizationError, EndpointNotFoundError, RelayTimeoutError,
 )
 from hybrid_connection.context import RelayedHttpListenerResponse
 from hybrid_connection.errors import relay_error, redact
@@ -514,3 +524,376 @@ async def test_timed_out_write_aborts_ambiguous_stream():
     transport.abort.assert_called_once()
     with pytest.raises(RuntimeError):
         await stream.send_bytes(b"must not replay")
+
+
+async def test_statusless_handshake_drops_are_transient_and_reconnect():
+    dropped = InvalidMessage("did not receive a valid HTTP response")
+    dropped.__cause__ = EOFError("connection closed while reading HTTP status line")
+    for err in (
+        dropped,
+        InvalidMessage("did not receive a valid HTTP response"),
+        InvalidProxyMessage("did not receive a valid HTTP response"),
+        EOFError("unexpected EOF"),
+    ):
+        mapped = relay_error(err, listener=True)
+        assert mapped.is_transient is True
+
+    for err in (
+        InvalidURI("bad://uri", "scheme isn't ws or wss"),
+        InvalidProxy("bad://proxy", "invalid proxy"),
+        InvalidUpgrade("Upgrade", "h2c"),
+        InvalidParameterName("foo"),
+        ValueError("invalid parameter"),
+    ):
+        mapped = relay_error(err, listener=True)
+        assert mapped.is_transient is False
+
+    receiver = listener(retry_policy=RetryPolicy(initial_delay=0.001, max_delay=0.001, jitter=0))
+    receiver._should_reconnect = True
+    receiver.last_error = relay_error(dropped, listener=True)
+
+    async def recover():
+        receiver._is_online = True
+        receiver.last_error = None
+
+    with patch.object(receiver, "_connect", side_effect=[dropped, None]) as connect:
+        async def side_effect():
+            if connect.await_count == 1:
+                receiver.last_error = relay_error(dropped, listener=True)
+                raise receiver.last_error
+            await recover()
+
+        connect.side_effect = side_effect
+        await asyncio.wait_for(receiver._reconnect_loop(), 1)
+    assert connect.await_count == 2
+    assert receiver.is_online
+    assert not receiver._terminal_failure
+
+
+@pytest.mark.parametrize("bad_frame", [
+    "unexpected-text-body",
+    b"x" * (65536 + 1),
+], ids=["text-frame", "oversized-binary"])
+async def test_control_channel_body_frame_error_is_transient(bad_frame):
+    receiver = listener(retry_policy=RetryPolicy(initial_delay=0.001, max_delay=0.001, jitter=0))
+    ws = AsyncMock()
+    ws.recv.side_effect = [
+        json.dumps({"request": {**request(), "body": True}}),
+        bad_frame,
+    ]
+    receiver._websocket = ws
+    receiver._is_online = True
+    receiver._should_reconnect = False
+    await receiver._receive_loop()
+    assert receiver.last_error is not None
+    assert receiver.last_error.is_transient is True
+    assert not receiver._terminal_failure
+
+
+async def test_preissued_sas_renewal_does_not_flood_or_spin(caplog):
+    now = 1_700_000_000.0
+    raw_sas = f"SharedAccessSignature sr=sb%3A%2F%2Fexample%2Fhc&sig=abc&se={int(now + 20)}&skn=key"
+    with patch("hybrid_connection.token_provider.time.time", return_value=now):
+        sas_provider = SasTokenProvider(raw_sas)
+        initial_token = sas_provider.get_token("sb://example/hc")
+
+    receiver = listener()
+    receiver._token_provider = sas_provider
+    receiver._current_token = initial_token
+    ws = AsyncMock()
+    receiver._websocket = ws
+    receiver._is_online = True
+
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+        current_time["value"] = now + 25.0
+
+    current_time = {"value": now}
+    with (
+        patch("hybrid_connection.token_provider.time.time", side_effect=lambda: current_time["value"]),
+        patch("hybrid_connection.listener.asyncio.sleep", side_effect=fake_sleep),
+    ):
+        await receiver._token_renewal_loop()
+
+    ws.send.assert_not_awaited()
+    assert sleeps == [20.0]
+    assert isinstance(receiver.last_error, AuthorizationError)
+    assert receiver.last_error.is_transient is False
+
+    # Non-transient AuthorizationError from a renewable provider also exits cleanly once expired
+    bad_cred = SimpleNamespace(
+        get_token=AsyncMock(side_effect=AuthorizationError("revoked", is_transient=False))
+    )
+    revoked_receiver = listener()
+    revoked_receiver._token_provider = AzureIdentityTokenProvider(bad_cred)
+    revoked_receiver._current_token = SecurityToken_for_test("old-tok", now - 1.0)
+    revoked_receiver._websocket = AsyncMock()
+    revoked_receiver._is_online = True
+    await revoked_receiver._token_renewal_loop()
+    assert isinstance(revoked_receiver.last_error, AuthorizationError)
+    assert revoked_receiver.last_error.is_transient is False
+
+
+async def test_cached_identity_token_uses_observed_lifetime_and_recomputes_interval():
+    now = 1_700_000_000.0
+    current_time = {"value": now}
+    token_calls = [
+        SimpleNamespace(token="cached-tok", expires_on=now + 40.0),
+        SimpleNamespace(token="fresh-tok", expires_on=now + 3600.0),
+    ]
+    credential = SimpleNamespace(get_token=AsyncMock(side_effect=token_calls))
+    id_provider = AzureIdentityTokenProvider(credential)
+
+    receiver = listener()
+    receiver._token_provider = id_provider
+    ws = AsyncMock()
+    receiver._websocket = ws
+    receiver._is_online = True
+
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) == 1:
+            # 30s remaining out of 40s observed (> 20s 50% threshold) -> no acquire yet;
+            # advance into renewal window (5s remaining <= 20s threshold).
+            current_time["value"] = now + 35.0
+        elif len(sleeps) == 2:
+            # Cached token returned unchanged -> no send, >=1s interval; advance slightly.
+            current_time["value"] = now + 36.0
+        else:
+            receiver._is_online = False
+
+    with (
+        patch("hybrid_connection.token_provider.time.time", side_effect=lambda: current_time["value"]),
+        patch("hybrid_connection.listener.asyncio.sleep", side_effect=fake_sleep),
+    ):
+        receiver._current_token = SecurityToken_for_test("cached-tok", now + 40.0)
+        current_time["value"] = now + 10.0  # 30s remaining out of 40s (> 50% threshold)
+        await receiver._token_renewal_loop()
+
+    # Step 1 (30s > 20s): did not call credential yet
+    # Step 2 (5s <= 20s): called credential -> returned unchanged "cached-tok" -> no renewToken sent, sleep >= 1.0s
+    # Step 3 (4s <= 20s): called credential -> returned "fresh-tok" (+3564s) -> renewToken sent once, sleep recomputed from new expiry!
+    assert credential.get_token.await_count == 2
+    ws.send.assert_awaited_once()
+    sent_payload = json.loads(ws.send.call_args.args[0])
+    assert sent_payload["renewToken"]["token"] == "fresh-tok"
+    assert sleeps[1] >= 1.0
+    assert sleeps[2] > 100.0
+
+
+def SecurityToken_for_test(token: str, expires_at: float):
+    from hybrid_connection.token_provider import SecurityToken
+    return SecurityToken(token, expires_at, "https://relay.azure.net/")
+
+
+async def test_stream_requests_async_input_stream_across_control_and_rendezvous():
+    seen = []
+
+    async def handler(context):
+        first = await context.request.input_stream.read(5)
+        rest = await context.request.read_body_async()
+        seen.append((context.request.http_method, context.request.has_entity_body, first, rest))
+
+    receiver = listener(stream_requests=True)
+    receiver._websocket = AsyncMock()
+    receiver.request_handler = handler
+
+    # 1. Control-channel POST with small body
+    await receiver._handle_control_request(
+        {**request(), "method": "POST", "body": True}, b"hello world"
+    )
+    # 2. Control-channel GET with empty body
+    await receiver._handle_control_request(
+        {**request(), "method": "GET", "body": False}, b""
+    )
+    # 3. Rendezvous GET with empty body
+    async def relay(ws):
+        await ws.send(json.dumps({"request": {**request(), "method": "GET", "body": False}}))
+        await ws.recv()
+        await ws.close()
+
+    async with websockets.serve(relay, "127.0.0.1", 0) as server:
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        await receiver._handle_rendezvous_request(url)
+
+    assert seen == [
+        ("POST", True, b"hello", b" world"),
+        ("GET", False, b"", b""),
+        ("GET", False, b"", b""),
+    ]
+    await receiver.close()
+
+
+async def test_max_http_body_size_enforced_across_control_and_rendezvous():
+    invoked = []
+    receiver = listener(limits=ListenerLimits(max_http_body_size=8))
+
+    async def handler(context):
+        invoked.append(context.request.read_body())
+
+    receiver.request_handler = handler
+    ws = AsyncMock()
+    ws.recv.side_effect = [
+        json.dumps({"request": {**request(), "id": "oversized", "method": "POST", "body": True}}),
+        b"0123456789abcdef",
+        json.dumps({"request": {**request(), "id": "ok", "method": "POST", "body": True}}),
+        b"1234",
+        asyncio.CancelledError(),
+    ]
+    receiver._websocket = ws
+    receiver._is_online = True
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await receiver._receive_loop()
+        if receiver._dispatch_tasks:
+            await asyncio.gather(*receiver._dispatch_tasks)
+        sent = [json.loads(call.args[0]) for call in ws.send.call_args_list if isinstance(call.args[0], str)]
+        by_id = {msg["response"]["requestId"]: msg["response"]["statusCode"] for msg in sent}
+        assert by_id["oversized"] == 413
+        assert by_id["ok"] == 200
+        assert invoked == [b"1234"]
+        assert receiver.is_online
+    finally:
+        await receiver.close()
+
+    # Streaming rendezvous request exceeding max_http_body_size returns 413 cleanly
+    stream_receiver = listener(
+        stream_requests=True, limits=ListenerLimits(max_http_body_size=8)
+    )
+
+    async def stream_handler(context):
+        await context.request.read_body_async()
+
+    stream_receiver.request_handler = stream_handler
+    rendezvous_responses = []
+
+    async def relay(rws):
+        await rws.send(json.dumps({"request": {**request(), "id": "rv-big", "method": "POST", "body": True}}))
+        async def chunks():
+            yield b"12345"
+            yield b"67890"
+        await rws.send(chunks())
+        rendezvous_responses.append(json.loads(await rws.recv()))
+        await rws.close()
+
+    async with websockets.serve(relay, "127.0.0.1", 0) as server:
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        await stream_receiver._handle_rendezvous_request(url)
+    assert rendezvous_responses[0]["response"]["statusCode"] == 413
+    await stream_receiver.close()
+
+    # Buffered rendezvous request exceeding max_http_body_size returns 413 cleanly
+    buffered_receiver = listener(
+        stream_requests=False, limits=ListenerLimits(max_http_body_size=8)
+    )
+    buffered_receiver.request_handler = handler
+    buffered_responses = []
+
+    async def relay_buffered(rws):
+        await rws.send(json.dumps({"request": {**request(), "id": "rv-buf", "method": "POST", "body": True}}))
+        await rws.send(b"0123456789")
+        buffered_responses.append(json.loads(await rws.recv()))
+        await rws.close()
+
+    async with websockets.serve(relay_buffered, "127.0.0.1", 0) as server:
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        await buffered_receiver._handle_rendezvous_request(url)
+    assert buffered_responses[0]["response"]["statusCode"] == 413
+    assert invoked == [b"1234"]
+    await buffered_receiver.close()
+
+
+async def test_stream_read_failure_aborts_without_masking_original_error():
+    async def failing_recv(decode=False):
+        raise OSError("socket reset")
+        yield b""  # pragma: no cover
+
+    async def broken_close(*args, **kwargs):
+        raise TimeoutError("close handshake timed out")
+
+    transport = SimpleNamespace(abort=Mock())
+    ws = SimpleNamespace(
+        recv_streaming=failing_recv,
+        close=broken_close,
+        transport=transport,
+    )
+    stream = HybridConnectionStream(ws, transport=TransportOptions(read_timeout=1.0))
+    with pytest.raises(RelayError, match="socket reset") as exc_info:
+        await stream.read(16)
+    assert not isinstance(exc_info.value, RelayTimeoutError)
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert stream.is_closed
+    transport.abort.assert_called_once()
+
+    # CancelledError during read() also aborts without awaiting hung close()
+    async def hanging_recv(decode=False):
+        await asyncio.Event().wait()
+        yield b""  # pragma: no cover
+
+    async def hanging_close(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    cancel_transport = SimpleNamespace(abort=Mock())
+    cancel_stream = HybridConnectionStream(
+        SimpleNamespace(recv_streaming=hanging_recv, close=hanging_close, transport=cancel_transport)
+    )
+    read_task = asyncio.create_task(cancel_stream.read(16))
+    await asyncio.sleep(0.01)
+    read_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(read_task, 0.5)
+    assert cancel_stream.is_closed
+    cancel_transport.abort.assert_called_once()
+
+
+def test_redact_preserves_diagnostics_and_redacts_keys_and_encoded_sas():
+    conn_str = (
+        "Endpoint=sb://example.servicebus.windows.net/;"
+        "SharedAccessKeyName=RootManageSharedAccessKey;"
+        "SharedAccessKey=superSecretKeyValue==;EntityPath=hc"
+    )
+    redacted_conn = redact(conn_str)
+    assert "superSecretKeyValue" not in redacted_conn
+    assert "EntityPath=hc" in redacted_conn
+
+    sas_conn = (
+        "Endpoint=sb://example/;EntityPath=hc;"
+        "SharedAccessSignature=SharedAccessSignature sr=x&sig=mySasSecret;OperationTimeout=00:01:00"
+    )
+    redacted_sas_conn = redact(sas_conn)
+    assert "mySasSecret" not in redacted_sas_conn
+    assert "OperationTimeout=00:01:00" in redacted_sas_conn
+
+    encoded = "https://example/?auth=SharedAccessSignature%20sr%3Dx%26sig%3DencodedSecret&TrackingId=trk-9"
+    redacted_encoded = redact(encoded)
+    assert "encodedSecret" not in redacted_encoded
+    assert "TrackingId=trk-9" in redacted_encoded
+
+    plus_encoded = "https://example/?auth=SharedAccessSignature+sr%3Dx%26sig%3DplusSecret"
+    assert "plusSecret" not in redact(plus_encoded)
+
+    diag_bearer = ValueError("Authorization: Bearer secret.jwt.value TrackingId:trk-bearer")
+    err_bearer = relay_error(diag_bearer)
+    assert "secret.jwt.value" not in str(err_bearer)
+    assert err_bearer.tracking_id == "trk-bearer"
+
+    diag_sas = ValueError("SharedAccessSignature sr=x&sig=sasSecret&se=1&skn=k TrackingId:trk-sas")
+    err_sas = relay_error(diag_sas)
+    assert "sasSecret" not in str(err_sas)
+    assert err_sas.tracking_id == "trk-sas"
+
+
+def test_package_hygiene_and_py_typed():
+    import sys
+    from pathlib import Path
+    import hybrid_connection
+
+    pkg_dir = Path(hybrid_connection.__file__).resolve().parent
+    assert not (pkg_dir.parent / "__init__.py").exists()
+    assert "src.hybrid_connection" not in sys.modules
+    assert (pkg_dir / "py.typed").is_file()

@@ -256,7 +256,7 @@ Represents an incoming HTTP request.
 - **`http_method`** (str): HTTP method (GET, POST, PUT, DELETE, etc.)
 - **`url`** (str): Request URL/path
 - **`headers`** (dict): HTTP request headers
-- **`input_stream`**: A `BytesIO` by default; an async reader for rendezvous bodies when `stream_requests=True`
+- **`input_stream`**: A `BytesIO` by default; an async reader (`RequestBody`) when `stream_requests=True`
 - **`has_entity_body`** (bool): Whether request has a body
 - **`content_length`** (int | None): Buffered body length, or `None` for an unread streaming body
 - **`content_type`** (str): Content-Type header value
@@ -337,8 +337,10 @@ listener.request_handler = handler
 
 By default, request bodies remain buffered for compatibility with synchronous
 `read_body()`. Enable `stream_requests=True` to receive rendezvous bodies before
-their final fragment. Control-channel bodies are always buffered, up to 64 KiB.
-All HTTP request bodies are bounded by `max_http_body_size`.
+their final fragment while exposing the same async `input_stream` reader across
+both control-channel and rendezvous requests (control-channel bodies up to
+64 KiB still arrive buffered on the wire). All HTTP request bodies are bounded
+by `max_http_body_size`.
 
 Response writes initially buffer up to 64 KiB before switching to rendezvous;
 the flush timer also starts transmission after two seconds. Use `write_async()`

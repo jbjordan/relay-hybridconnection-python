@@ -1,16 +1,35 @@
 """Stable Relay exceptions and credential-safe diagnostics."""
 
 import re
-from websockets.exceptions import ConnectionClosed, InvalidHandshake
+from websockets.exceptions import (
+    ConnectionClosed,
+    InvalidHandshake,
+    InvalidMessage,
+    InvalidProxy,
+    InvalidURI,
+    ProxyError,
+)
 
 
 def redact(value: object) -> str:
     """Remove credentials from exception text before exposing or logging it."""
     text = str(value)
-    text = re.sub(r"(?i)(sb-hc-token=)[^&\s]+", r"\1<redacted>", text)
+    text = re.sub(r"(?i)(sb-hc-token=)[^&\s\"']+", r"\1<redacted>", text)
+    text = re.sub(r"(?i)(SharedAccessKey=)[^;\s\"'&]+", r"\1<redacted>", text)
+    text = re.sub(
+        r"(?i)(SharedAccessSignature=)(?:SharedAccessSignature(?:\s+|%20|\+))?[^\s,;\"']+",
+        r"\1<redacted>",
+        text,
+    )
+    text = re.sub(
+        r"(?i)(SharedAccessSignature(?:%20|\+))[^&\s,;\"']+",
+        r"\1<redacted>",
+        text,
+    )
     return re.sub(
-        r"(?i)(SharedAccessSignature\s+|Bearer\s+)[^\r\n]+",
-        r"\1<redacted>", text,
+        r"(?i)(SharedAccessSignature\s+|Bearer\s+)[^\s,;\"']+",
+        r"\1<redacted>",
+        text,
     )
 
 
@@ -41,8 +60,8 @@ class RelayTimeoutError(RelayError, TimeoutError):
 
 
 class ProtocolError(RelayError):
-    def __init__(self, message, **kwargs):
-        super().__init__(message, is_transient=False, **kwargs)
+    def __init__(self, message, *, is_transient=False, **kwargs):
+        super().__init__(message, is_transient=is_transient, **kwargs)
 
 
 def relay_error(error, *, tracking_id=None, status_code=None, listener=False):
@@ -50,6 +69,7 @@ def relay_error(error, *, tracking_id=None, status_code=None, listener=False):
         return error
     response = getattr(error, "response", None)
     status = status_code or getattr(response, "status_code", None)
+    cause = getattr(error, "__cause__", None)
     received = error.rcvd if isinstance(error, ConnectionClosed) else None
     close_code = received.code if received else None
     text = redact(error) or type(error).__name__
@@ -66,11 +86,21 @@ def relay_error(error, *, tracking_id=None, status_code=None, listener=False):
         kind, transient = EndpointNotFoundError, not listener
     elif status in (429, 503):
         kind = ServerBusyError
-    elif status in (408, 504) or isinstance(error, TimeoutError):
+    elif (
+        status in (408, 504)
+        or isinstance(error, TimeoutError)
+        or isinstance(cause, TimeoutError)
+    ):
         kind = RelayTimeoutError
     elif status is not None:
         transient = status >= 500
-    elif isinstance(error, (ValueError, TypeError, InvalidHandshake)):
+    elif isinstance(error, (InvalidMessage, ProxyError, EOFError)) or isinstance(
+        cause, (EOFError, OSError)
+    ):
+        transient = True
+    elif isinstance(
+        error, (ValueError, TypeError, InvalidURI, InvalidProxy, InvalidHandshake)
+    ):
         transient = False
     # 1008 can mean an expired token: reconnect with a newly acquired token.
     return kind(text, is_transient=transient, status_code=status,

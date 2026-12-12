@@ -80,6 +80,7 @@ class RelayedHttpListenerRequest:
         self._body = body if body is not None else b""
         self._input_stream = BytesIO(self._body)
         self._body_stream = body_stream
+        self._body_buffered = body_stream is None
     
     @property
     def http_method(self) -> str:
@@ -97,14 +98,16 @@ class RelayedHttpListenerRequest:
         return self._headers
     
     @property
-    def input_stream(self) -> BytesIO:
+    def input_stream(self):
         """Get a stream for reading the request body."""
         return self._body_stream if self._body_stream is not None else self._input_stream
     
     @property
     def has_entity_body(self) -> bool:
         """Check if the request has a body."""
-        return self._body_stream is not None or len(self._body) > 0
+        if self._body_stream is not None and not self._body_buffered:
+            return getattr(self._body_stream, "has_data", True)
+        return len(self._body) > 0
     
     def get_header(self, name: str, default: Optional[str] = None) -> Optional[str]:
         """
@@ -127,7 +130,9 @@ class RelayedHttpListenerRequest:
     @property
     def content_length(self) -> Optional[int]:
         """Get the content length of the request body."""
-        return None if self._body_stream is not None else len(self._body)
+        if self._body_buffered:
+            return len(self._body)
+        return getattr(self._body_stream, "known_length", None)
     
     @property
     def content_type(self) -> Optional[str]:
@@ -136,21 +141,21 @@ class RelayedHttpListenerRequest:
     
     def read_body(self) -> bytes:
         """Read the entire request body."""
-        if self._body_stream is not None:
+        if not self._body_buffered:
             raise RuntimeError("Streaming request: use await read_body_async() or iter_body()")
         return self._body
 
     async def read_body_async(self) -> bytes:
-        if self._body_stream is not None:
+        if not self._body_buffered and self._body_stream is not None:
             self._body = await self._body_stream.read(-1)
-            self._body_stream = None
+            self._body_buffered = True
             self._input_stream = BytesIO(self._body)
         return self._body
 
     async def iter_body(self, chunk_size=65536):
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
-        if self._body_stream is not None:
+        if not self._body_buffered and self._body_stream is not None:
             while chunk := await self._body_stream.read(chunk_size):
                 yield chunk
         else:
