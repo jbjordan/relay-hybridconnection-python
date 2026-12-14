@@ -413,3 +413,117 @@ class TestReceiveLoopDispatch:
             handle.assert_awaited_once()
             assert listener.is_online
             assert "malformed control message" in caplog.text
+
+
+class TestSubprotocolMismatchAndRendezvousRejection:
+    """Tests for WebSocket subprotocol negotiation guards and reject handshake edge cases."""
+
+    @pytest.mark.asyncio
+    async def test_rejects_when_client_offers_only_unsupported_subprotocols(self):
+        """If the client offers subprotocols and none match listener.subprotocols, reject with 400."""
+        listener = HybridConnectionListener(
+            "sb://contoso.servicebus.windows.net/hc1",
+            TokenProvider("RootManageSharedAccessKey", _random_sas_key()),
+            subprotocols=["chat.v2"],
+        )
+
+        with patch.object(listener, "_reject_rendezvous", new=AsyncMock()) as mock_reject:
+            await listener._handle_accept(
+                {
+                    "address": "wss://dc-node/$hc/hc1?sb-hc-action=accept",
+                    "id": "subproto-mismatch-1",
+                    "connect_headers": {"Sec-WebSocket-Protocol": "mqtt, graphql-ws"},
+                }
+            )
+
+        mock_reject.assert_awaited_once_with(
+            address="wss://dc-node/$hc/hc1?sb-hc-action=accept",
+            status_code=400,
+            status_description="No supported WebSocket subprotocol",
+        )
+        assert listener._pending_connections.empty()
+
+    @pytest.mark.asyncio
+    async def test_rejects_when_accept_handler_selects_unoffered_subprotocol(self):
+        """A custom accept_handler cannot select a Sec-WebSocket-Protocol the client never offered."""
+        listener = _build_listener()
+
+        def pick_unoffered(context):
+            context.response.headers["Sec-WebSocket-Protocol"] = "custom-unoffered"
+            return True
+
+        listener.accept_handler = pick_unoffered
+
+        with patch.object(listener, "_reject_rendezvous", new=AsyncMock()) as mock_reject:
+            await listener._handle_accept(
+                {
+                    "address": "wss://dc-node/$hc/hc1?sb-hc-action=accept",
+                    "id": "subproto-unoffered-1",
+                    "connect_headers": {},
+                }
+            )
+
+        mock_reject.assert_awaited_once_with(
+            address="wss://dc-node/$hc/hc1?sb-hc-action=accept",
+            status_code=400,
+            status_description="Selected subprotocol was not offered",
+        )
+
+    @pytest.mark.asyncio
+    async def test_accept_handler_returning_none_implicitly_accepts_and_missing_address_is_ignored(self):
+        """Returning None from accept_handler accepts the connection; missing address returns safely."""
+        listener = _build_listener()
+        listener.accept_handler = lambda _ctx: None
+
+        # Missing address logs and exits without attempting a WebSocket dial
+        await listener._handle_accept({"id": "no-addr", "connect_headers": {}})
+        assert listener._pending_connections.empty()
+
+        # Dial failure during _accept_rendezvous logs and returns without queuing a broken stream
+        with patch("hybrid_connection.listener.websockets.connect", new=AsyncMock(side_effect=OSError("dial failed"))):
+            await listener._handle_accept(
+                {
+                    "address": "wss://dc-node/$hc/hc1?sb-hc-action=accept",
+                    "id": "dial-fail-1",
+                    "connect_headers": {},
+                }
+            )
+        assert listener._pending_connections.empty()
+
+    @pytest.mark.asyncio
+    async def test_reject_rendezvous_handles_410_gone_invalid_url_and_close_failure(self, caplog):
+        """_reject_rendezvous treats HTTP 410 as expected, ignores bad URLs, and aborts on close failure."""
+        import logging
+        from unittest.mock import Mock
+        from websockets.datastructures import Headers
+        from websockets.exceptions import InvalidStatus
+        from websockets.http11 import Response
+
+        listener = _build_listener()
+        caplog.set_level(logging.DEBUG)
+
+        # 1. Invalid reject URL returns without dialing
+        await listener._reject_rendezvous(address="", status_code=400, status_description="Bad")
+
+        # 2. Expected HTTP 410 Gone from Azure Relay logs at DEBUG, not WARNING
+        gone_exc = InvalidStatus(Response(410, "Gone", Headers()))
+        with patch("hybrid_connection.listener.websockets.connect", new=AsyncMock(side_effect=gone_exc)):
+            await listener._reject_rendezvous(
+                address="wss://dc-node/$hc/hc1?sb-hc-action=accept",
+                status_code=401,
+                status_description="Unauthorized",
+            )
+        assert "HTTP 410" in caplog.text
+
+        # 3. If a test/proxy socket opens and then fails on close(), transport.abort() cleans it up
+        rogue_ws = MagicMock()
+        rogue_ws.close = AsyncMock(side_effect=OSError("close failed"))
+        rogue_ws.transport.abort = Mock()
+        with patch("hybrid_connection.listener.websockets.connect", new=AsyncMock(return_value=rogue_ws)):
+            await listener._reject_rendezvous(
+                address="wss://dc-node/$hc/hc1?sb-hc-action=accept",
+                status_code=403,
+                status_description="Forbidden",
+            )
+        rogue_ws.transport.abort.assert_called_once()
+

@@ -282,3 +282,90 @@ class TestTokenProvider:
         token = provider.get_token("https://test.servicebus.windows.net/hc")
         
         assert not token.is_expired
+
+
+class TestSasAndAzureIdentityProviders:
+    """Validation tests for SasTokenProvider, AzureIdentityTokenProvider, and acquire_token."""
+
+    def test_from_sas_token_factory_returns_non_renewable_provider(self):
+        """TokenProvider.from_sas_token wraps a preissued SAS token and marks it non-renewable."""
+        future = int(time.time()) + 3600
+        raw_sas = f"SharedAccessSignature sr=http%3A%2F%2Ftest%2Fhc&sig=abc123&se={future}&skn=policy"
+
+        provider = TokenProvider.from_sas_token(raw_sas)
+
+        assert provider.is_renewable is False
+        assert provider.get_token("sb://test/hc").token == raw_sas
+
+    @pytest.mark.parametrize(
+        "bad_sas,expected_message",
+        [
+            ("Bearer eyJhbGciOi...", "Expected a SharedAccessSignature token"),
+            ("SharedAccessSignature sr=http%3A%2F%2Ftest%2Fhc&sig=abc&se=0&skn=k", "Invalid SAS token fields"),
+            ("SharedAccessSignature sr=http%3A%2F%2Ftest%2Fhc&sig=abc&se=nan&skn=k", "Invalid SAS token fields"),
+            ("SharedAccessSignature sr=http%3A%2F%2Ftest%2Fhc&sig=abc&se=9999999999&se=9999999998&skn=k", "Invalid SAS token fields"),
+            ("SharedAccessSignature sr=http%3A%2F%2Ftest%2Fhc&sig=&se=9999999999&skn=k", "Invalid SAS token fields"),
+        ],
+    )
+    def test_sas_token_provider_rejects_malformed_tokens(self, bad_sas, expected_message):
+        """Malformed, duplicate, unsigned, or non-positive-expiry SAS strings raise ValueError."""
+        from hybrid_connection.token_provider import SasTokenProvider
+
+        with pytest.raises(ValueError, match=expected_message):
+            SasTokenProvider(bad_sas)
+
+    @pytest.mark.asyncio
+    async def test_azure_identity_provider_rejects_synchronous_credential(self):
+        """Passing a sync credential from azure.identity instead of azure.identity.aio raises TypeError."""
+        from types import SimpleNamespace
+        from hybrid_connection.token_provider import acquire_token
+
+        sync_credential = SimpleNamespace(
+            get_token=lambda scope: SimpleNamespace(token="sync-tok", expires_on=time.time() + 600)
+        )
+        provider = TokenProvider.from_credential(sync_credential)
+
+        with pytest.raises(TypeError, match="azure.identity.aio"):
+            await acquire_token(provider, "sb://test.servicebus.windows.net/hc")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raw_token,expires_offset,expected_exc,expected_match",
+        [
+            ("", 600, ValueError, "empty or invalid token"),
+            (None, 600, ValueError, "empty or invalid token"),
+            ("valid-jwt", float("nan"), ValueError, "invalid expiry"),
+            ("valid-jwt", -5, Exception, "expired token"),
+        ],
+    )
+    async def test_acquire_token_rejects_empty_invalid_or_expired_tokens(
+        self, raw_token, expires_offset, expected_exc, expected_match
+    ):
+        """acquire_token validates token text, finite expiry, and freshness before network use."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from hybrid_connection.errors import AuthorizationError
+        from hybrid_connection.token_provider import acquire_token
+
+        expires_on = expires_offset if expires_offset != expires_offset else time.time() + expires_offset
+        credential = SimpleNamespace(
+            get_token=AsyncMock(return_value=SimpleNamespace(token=raw_token, expires_on=expires_on))
+        )
+        provider = TokenProvider.from_credential(credential)
+
+        target_exc = AuthorizationError if expected_exc is Exception else expected_exc
+        with pytest.raises(target_exc, match=expected_match):
+            await acquire_token(provider, "sb://test.servicebus.windows.net/hc")
+
+    @pytest.mark.asyncio
+    async def test_acquire_token_supports_custom_synchronous_provider(self):
+        """Custom providers implementing only synchronous get_token() remain supported."""
+        from hybrid_connection.token_provider import acquire_token
+
+        class SyncOnlyProvider:
+            def get_token(self, audience: str) -> SecurityToken:
+                return SecurityToken("SharedAccessSignature custom", time.time() + 600, audience)
+
+        token = await acquire_token(SyncOnlyProvider(), "sb://test.servicebus.windows.net/hc")
+        assert token.token == "SharedAccessSignature custom"
+

@@ -253,3 +253,98 @@ class TestStreamAsyncIteration:
             (b"two", MESSAGE_TYPE_BINARY),
             ("three", MESSAGE_TYPE_TEXT),
         ]
+
+    @pytest.mark.asyncio
+    async def test_async_iteration_stops_immediately_when_already_closed(self):
+        """Iterating an already-closed HybridConnectionStream yields nothing."""
+        ws = _fake_ws()
+        stream = HybridConnectionStream(ws)
+        await stream.close()
+
+        items = [item async for item in stream]
+        assert items == []
+
+
+class TestStreamByteReadsAndShutdown:
+    """Tests for byte-oriented read()/write() guards and half-close shutdown behavior."""
+
+    @pytest.mark.asyncio
+    async def test_read_validates_size_and_handles_zero_and_closed_eof(self):
+        """read(-1) raises ValueError, read(0) returns b'', and closed streams return EOF."""
+        ws = _fake_ws()
+        stream = HybridConnectionStream(ws)
+
+        with pytest.raises(ValueError, match="bounded positive read size"):
+            await stream.read(-1)
+
+        assert await stream.read(0) == b""
+        await stream.write(b"outbound")
+        ws.send.assert_awaited_once_with(b"outbound")
+
+        await stream.close()
+        assert await stream.read(64) == b""
+
+    @pytest.mark.asyncio
+    async def test_interleaving_receive_with_buffered_byte_reads_raises(self):
+        """Calling receive() while unread bytes remain in the read() buffer raises RuntimeError."""
+        async def fragments(decode=False):
+            yield b"abcdef"
+
+        ws = _fake_ws()
+        ws.recv_streaming = fragments
+        stream = HybridConnectionStream(ws)
+
+        assert await stream.read(3) == b"abc"
+        with pytest.raises(RuntimeError, match="Finish byte-stream reads before switching to receive"):
+            await stream.receive()
+        assert await stream.read(3) == b"def"
+
+    @pytest.mark.asyncio
+    async def test_read_abnormal_close_cancels_shutdown_timer_and_raises_relay_error(self):
+        """An abnormal WebSocket close during read() cancels any shutdown timer and raises."""
+        from websockets.frames import Close
+        from hybrid_connection.options import TransportOptions
+
+        async def broken_fragments(decode=False):
+            raise ConnectionClosedError(Close(1011, "peer crashed"), None)
+            yield b""  # pragma: no cover
+
+        ws = _fake_ws()
+        ws.recv_streaming = broken_fragments
+        ws.drain = AsyncMock()
+        stream = HybridConnectionStream(ws, transport=TransportOptions(close_timeout=5.0))
+
+        await stream.shutdown()
+        # Repeat shutdown is a no-op once write side is closed
+        await stream.shutdown()
+        ws.protocol.send_close.assert_called_once_with(1000, "Shutdown")
+
+        with pytest.raises(ConnectionError, match="peer crashed"):
+            await stream.read(16)
+        assert stream.is_closed is True
+
+    @pytest.mark.asyncio
+    async def test_shutdown_aborts_transport_on_drain_error_or_unresponsive_peer(self):
+        """shutdown() aborts the transport if drain() fails or if the peer ignores the close frame."""
+        from hybrid_connection.options import TransportOptions
+
+        # Case 1: drain() fails immediately with OSError
+        ws_fail = _fake_ws()
+        ws_fail.drain = AsyncMock(side_effect=OSError("broken pipe"))
+        stream_fail = HybridConnectionStream(ws_fail)
+
+        with pytest.raises(ConnectionError, match="broken pipe"):
+            await stream_fail.shutdown()
+        assert stream_fail.is_closed is True
+        ws_fail.transport.abort.assert_called_once()
+
+        # Case 2: peer never replies with a close frame before close_timeout expires
+        ws_stall = _fake_ws()
+        ws_stall.drain = AsyncMock()
+        stream_stall = HybridConnectionStream(
+            ws_stall, transport=TransportOptions(close_timeout=0.02)
+        )
+        await stream_stall.shutdown()
+        await asyncio.sleep(0.05)
+        ws_stall.transport.abort.assert_called_once()
+
