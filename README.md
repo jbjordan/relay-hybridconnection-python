@@ -466,7 +466,10 @@ exception types. Response-send failures are terminal, not retried.
 
 ## Running the Samples
 
-All samples read the Azure Relay connection string from the `relay-python` environment variable.
+All samples read the Azure Relay connection string from the `relay-python` environment
+variable at startup. Missing or invalid configuration produces a diagnostic on stderr
+and a nonzero exit status. Characters the console cannot display are escaped in
+the output only; the samples send and compare the original data.
 Run one listener/sender pair at a time on the same Hybrid Connection. Both listeners
 retry transient disconnects and exit with a nonzero status on terminal failure.
 Press Ctrl+C to stop a listener normally.
@@ -515,7 +518,10 @@ python samples/websocket_listener.py
 python samples/websocket_sender.py
 ```
 
-You should see the sender print three round-trip text messages and one binary round-trip, while the listener logs each session.
+The sender checks three text echoes and one binary echo. It exits with status 0
+only if every reply matches both the original payload and the WebSocket message
+type. A mismatch, connection failure, or timeout stops the sender with a
+diagnostic on stderr and a nonzero exit status.
 
 ## Running Tests
 
@@ -550,6 +556,7 @@ SKIP_INTEGRATION=1 pytest
 ### Run Tests with Coverage
 
 ```bash
+python -m pip install pytest-cov
 pytest --cov=hybrid_connection --cov-report=html
 ```
 
@@ -590,8 +597,9 @@ hybrid-connection-python/
 │   ├── test_hybrid_request.py               # HTTP request/response tests (incl. rendezvous upgrade)
 │   ├── test_integration_rendezvous.py       # In-process fake-relay tests
 │   ├── test_integration.py                  # Live integration tests (requires Azure)
-│   ├── test_hello_world_listener.py         # Sample tests
-│   └── test_sender.py                       # Sender tests
+│   ├── test_hello_world_listener.py         # HTTP listener and sample startup tests
+│   ├── test_sender.py                       # HTTP sender tests
+│   └── test_websocket_samples.py            # Echo, encoding and sender failure tests
 ├── samples/
 │   ├── hello_world_listener.py      # HTTP listener demo
 │   ├── sender.py                    # HTTP sender demo

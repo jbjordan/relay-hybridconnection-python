@@ -2,10 +2,12 @@
 
 import asyncio
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
+from websockets.exceptions import ConnectionClosedError
 
 from hybrid_connection.listener import HybridConnectionListener
 from hybrid_connection.token_provider import TokenProvider
+from tests import idle_websocket
 
 
 @pytest.fixture
@@ -142,101 +144,43 @@ async def test_ping_sent_periodically(listener):
 
 
 @pytest.mark.asyncio
-@pytest.mark.timeout(5)
-async def test_ping_handles_connection_closed(listener):
-    """Test that ping handles closed connections gracefully."""
-    listener._ping_interval = 0.1
-    
-    # Mock ping to raise exception
-    async def mock_ping_error():
-        raise Exception("Connection closed")
-    
-    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
-        mock_ws = AsyncMock()
-        
-        # Return accept message once, then block on recv() forever
-        accept_received = [False]
-        async def mock_recv():
-            if not accept_received[0]:
-                accept_received[0] = True
-                return '{"type": "accept", "address": "test"}'
-            await asyncio.Event().wait()
-        
-        mock_ws.recv = mock_recv
-        mock_ws.close = AsyncMock()
-        mock_ws.ping = mock_ping_error
-        mock_connect.return_value = mock_ws
-        
-        try:
-            await listener.open()
-            
-            # Wait for ping to be attempted
-            await asyncio.sleep(0.15)
-        finally:
-            # Verify listener didn't crash
-            await listener.close()
-
-
-@pytest.mark.asyncio
 @pytest.mark.timeout(10)
 async def test_ping_stops_when_offline(listener):
     """Test that ping loop stops when listener goes offline."""
-    listener._ping_interval = 0.1
-    
-    ping_count = [0]
-    
-    async def mock_ping():
-        ping_count[0] += 1
-        future = asyncio.Future()
-        future.set_result(None)
-        return future
-    
-    with patch('hybrid_connection.listener.websockets.connect', new_callable=AsyncMock) as mock_connect:
-        mock_ws = AsyncMock()
-        
-        # Return accept message once, then block on recv() forever
-        accept_received = [False]
-        async def mock_recv():
-            if not accept_received[0]:
-                accept_received[0] = True
-                return '{"type": "accept", "address": "test"}'
-            await asyncio.Event().wait()
-        
-        mock_ws.recv = mock_recv
-        mock_ws.close = AsyncMock()
-        mock_ws.ping = mock_ping
-        mock_connect.return_value = mock_ws
-        
+    listener._ping_interval = 0.01
+    websocket = idle_websocket()
+    ping_sent = asyncio.Event()
+    pong = asyncio.get_running_loop().create_future()
+
+    async def ping():
+        ping_sent.set()
+        return pong
+
+    websocket.ping.side_effect = ping
+    with patch("websockets.connect", new=AsyncMock(return_value=websocket)):
         try:
             await listener.open()
-            
-            # Wait for a ping
-            await asyncio.sleep(0.15)
-            
-            initial_count = ping_count[0]
-            
-            # Set offline
+            await asyncio.wait_for(ping_sent.wait(), timeout=1)
             listener._is_online = False
-            
-            # Wait some more
-            await asyncio.sleep(0.2)
-            
-            # Verify no more pings were sent
-            # (may be +1 if one was in flight)
-            assert ping_count[0] <= initial_count + 1
+            pong.set_result(None)
+            await asyncio.wait_for(listener._ping_task, timeout=1)
+            websocket.ping.assert_awaited_once()
         finally:
             await listener.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [TimeoutError("No pong"), OSError("Socket lost")])
+@pytest.mark.parametrize("failure", [
+    TimeoutError("No pong"), OSError("Socket lost"), ConnectionClosedError(None, None),
+])
 async def test_failed_ping_retires_connection_and_stops_reader(listener, failure):
     listener._ping_interval = 0.01
-    websocket = AsyncMock()
-    websocket.recv.side_effect = asyncio.Event().wait
+    websocket = idle_websocket()
     websocket.ping.side_effect = failure
     offline = asyncio.Event()
     listener.on_offline = offline.set
+    retired = asyncio.Event()
+    websocket.close.side_effect = retired.set
 
     with patch(
         "hybrid_connection.listener.websockets.connect",
@@ -246,8 +190,9 @@ async def test_failed_ping_retires_connection_and_stops_reader(listener, failure
             await listener.open()
             reader = listener._receive_task
             renewal = listener._token_renewal_task
-            await asyncio.wait_for(offline.wait(), timeout=1)
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(retired.wait(), timeout=1)
+            websocket.ping.assert_awaited_once()
+            assert offline.is_set()
             assert not listener.is_online
             assert reader.done()
             assert renewal.done()

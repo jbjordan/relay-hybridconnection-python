@@ -1,79 +1,70 @@
 """Tests for the Hello World sample and both listeners' disconnect handling."""
 
 import asyncio
-import os
-import sys
-from importlib import import_module
+from contextlib import redirect_stdout
 from unittest.mock import AsyncMock
 
 import pytest
 
-from hybrid_connection import RelayError, RetryPolicy
-
-# Add samples directory to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'samples'))
-
-
-def test_hello_world_listener_imports():
-    """Test that the hello_world_listener module can be imported."""
-    try:
-        import hello_world_listener
-        assert hello_world_listener is not None
-    except ImportError as e:
-        pytest.fail(f"Failed to import hello_world_listener: {e}")
-
-
-def test_connection_string_defined():
-    """Test that CONNECTION_STRING is defined in the module."""
-    import hello_world_listener
-    assert hasattr(hello_world_listener, 'CONNECTION_STRING')
-    assert hello_world_listener.CONNECTION_STRING.startswith('Endpoint=sb://')
-
-
-def test_html_response_defined():
-    """Test that HTML_RESPONSE is defined and contains expected content."""
-    import hello_world_listener
-    assert hasattr(hello_world_listener, 'HTML_RESPONSE')
-    assert 'Hello World!' in hello_world_listener.HTML_RESPONSE
-    assert 'ralph loop' in hello_world_listener.HTML_RESPONSE
+from hybrid_connection import (
+    HybridConnectionListener,
+    RelayedHttpListenerContext,
+    RelayedHttpListenerRequest,
+    RelayError,
+    RetryPolicy,
+)
+from samples import hello_world_listener, websocket_listener
 
 
 def test_html_response_is_valid_html():
     """Test that the HTML response is valid HTML."""
-    import hello_world_listener
     html = hello_world_listener.HTML_RESPONSE
     assert '<!DOCTYPE html>' in html
     assert '<html>' in html
     assert '</html>' in html
     assert '<body>' in html
     assert '</body>' in html
-
-
-def test_main_function_exists():
-    """Test that the main() function is defined."""
-    import hello_world_listener
-    assert hasattr(hello_world_listener, 'main')
-    assert callable(hello_world_listener.main)
+    assert '<h1>Hello World!</h1>' in html
+    assert 'ralph loop' in html
 
 
 @pytest.mark.asyncio
-async def test_listener_creation():
-    """Test that a listener can be created from the connection string."""
-    from hybrid_connection import HybridConnectionListener
-    import hello_world_listener
-    
-    # This should not raise an error
-    listener = HybridConnectionListener.from_connection_string(
-        hello_world_listener.CONNECTION_STRING
+async def test_hello_world_serves_unicode_request_on_cp1252(mocker, cp1252_stdout, connection_string):
+    context = RelayedHttpListenerContext(RelayedHttpListenerRequest("GET", "/\u4e16\u754c"))
+    listener = AsyncMock(last_error=None)
+
+    async def request_then_stop():
+        await listener.request_handler(context)
+        listener.on_stopped()
+
+    listener.open.side_effect = request_then_stop
+    create = mocker.patch.object(
+        HybridConnectionListener, "from_connection_string", return_value=listener
     )
-    assert listener is not None
-    assert not listener.is_online
+    with redirect_stdout(cp1252_stdout):
+        await asyncio.wait_for(hello_world_listener.main(), timeout=2)
+
+    create.assert_called_once_with(connection_string)
+    listener.close.assert_awaited_once()
+    assert context.response.is_closed
+    assert context.response.status_code == 200
+    assert context.response.headers["Content-Type"] == "text/html; charset=utf-8"
+    assert context.response.get_body() == hello_world_listener.HTML_RESPONSE.encode("utf-8")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sample_name", ["hello_world_listener", "websocket_listener"])
-async def test_sample_listener_retries_then_reports_terminal_error(sample_name, mocker):
-    sample = import_module(sample_name)
+@pytest.mark.parametrize("filename", [
+    "hello_world_listener.py", "sender.py", "websocket_listener.py", "websocket_sender.py",
+])
+async def test_sample_cli_reports_missing_configuration(filename, run_sample_cli, monkeypatch):
+    monkeypatch.delenv("relay-python")
+    message = await run_sample_cli(filename)
+    assert "relay-python" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sample", [hello_world_listener, websocket_listener])
+async def test_sample_listener_retries_then_reports_terminal_error(sample, mocker):
     first, second = AsyncMock(), AsyncMock()
     first.recv.side_effect = ConnectionError("temporary disconnect")
     second.recv.side_effect = RelayError("listener stopped", is_transient=False)

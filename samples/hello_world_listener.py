@@ -10,35 +10,15 @@ about the Python implementation created using the ralph loop.
 """
 
 import asyncio
-import os
 import sys
 from pathlib import Path
 
-# Add the src directory to the path so we can import hybrid_connection
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+# Support both direct and module execution from a source checkout.
+root = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(root / "src"), str(root)]
 
 from hybrid_connection import HybridConnectionListener
-
-
-def get_relay_connection_string() -> str:
-    """Get the Azure Relay connection string from environment variable.
-    
-    Returns:
-        The connection string from the 'relay-python' environment variable.
-    
-    Raises:
-        ValueError: If the environment variable is not set.
-    """
-    conn_str = os.environ.get("relay-python")
-    if not conn_str:
-        raise ValueError(
-            "Environment variable 'relay-python' is not set. "
-            "Please set it to your Azure Relay connection string."
-        )
-    return conn_str
-
-
-CONNECTION_STRING = get_relay_connection_string()
+from samples import get_relay_connection_string, print_message
 
 HTML_RESPONSE = """<!DOCTYPE html>
 <html>
@@ -79,7 +59,7 @@ HTML_RESPONSE = """<!DOCTYPE html>
 
 async def main():
     """Main entry point for the Hello World listener."""
-    listener = HybridConnectionListener.from_connection_string(CONNECTION_STRING)
+    listener = HybridConnectionListener.from_connection_string(get_relay_connection_string())
     
     # Set up event callbacks
     listener.on_connecting = lambda: print("Connecting to Azure Relay...")
@@ -91,7 +71,7 @@ async def main():
     # Define the request handler
     async def request_handler(context):
         """Handle incoming HTTP requests."""
-        print(f"Received {context.request.http_method} request to {context.request.url}")
+        print_message(f"Received {context.request.http_method} request to {context.request.url}")
         
         # Set response properties
         context.response.status_code = 200
@@ -121,7 +101,7 @@ async def main():
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except ConnectionError as exc:
+    except (ConnectionError, ValueError) as exc:
         sys.exit(f"Listener stopped: {exc}")
     except KeyboardInterrupt:
         # Handle Ctrl+C gracefully

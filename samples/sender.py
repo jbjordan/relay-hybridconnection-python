@@ -6,16 +6,18 @@ HTTP GET requests to the listener through the Azure Relay.
 """
 
 import asyncio
-import os
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+# Support both direct and module execution from a source checkout.
+root = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(root / "src"), str(root)]
 
 from hybrid_connection import RelayConnectionStringBuilder
+from samples import get_relay_connection_string, print_message
 
 
 def get_relay_url() -> str:
@@ -27,45 +29,36 @@ def get_relay_url() -> str:
     Raises:
         ValueError: If the environment variable is not set or missing required parts.
     """
-    conn_str = os.environ.get("relay-python")
-    if not conn_str:
-        raise ValueError(
-            "Environment variable 'relay-python' is not set. "
-            "Please set it to your Azure Relay connection string."
-        )
-    
-    address = RelayConnectionStringBuilder(conn_str).build_uri()
+    address = RelayConnectionStringBuilder(get_relay_connection_string()).build_uri()
     return urlsplit(address)._replace(scheme="https").geturl()
-
-
-RELAY_URL = get_relay_url()
 
 
 async def main() -> int:
     """Send an anonymous GET and verify the Hello World listener's response."""
-    print(f"Sending request to: {RELAY_URL}")
+    relay_url = get_relay_url()
+    print_message(f"Sending request to: {relay_url}")
     print("-" * 60)
     
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(
-                RELAY_URL, timeout=aiohttp.ClientTimeout(total=30), allow_redirects=False
+                relay_url, timeout=aiohttp.ClientTimeout(total=30), allow_redirects=False
             ) as response:
                 if response.status != 200:
                     print(f"Expected HTTP 200, got {response.status} {response.reason}", file=sys.stderr)
                     if response.status in (401, 403):
                         print("This sample requires anonymous sender access.", file=sys.stderr)
                     return 1
-                print(f"Status: {response.status} {response.reason}")
+                print_message(f"Status: {response.status} {response.reason}")
                 print("\nResponse Headers:")
                 for header, value in response.headers.items():
-                    print(f"  {header}: {value}")
+                    print_message(f"  {header}: {value}")
                 
                 print("\n" + "=" * 60)
                 print("Response Body:")
                 print("=" * 60)
                 body = await response.text()
-                print(body)
+                print_message(body)
                 if "<h1>Hello World!</h1>" not in body:
                     print("Missing the expected Hello World! heading.", file=sys.stderr)
                     return 1
@@ -78,4 +71,7 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    try:
+        sys.exit(asyncio.run(main()))
+    except ValueError as exc:
+        sys.exit(f"Sender failed: {exc}")

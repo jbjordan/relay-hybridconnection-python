@@ -2,11 +2,13 @@
 
 import pytest
 import asyncio
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 import websockets
 
 from hybrid_connection.listener import HybridConnectionListener
+from hybrid_connection.options import RetryPolicy
 from hybrid_connection.token_provider import TokenProvider
+from tests import idle_websocket
 
 
 @pytest.fixture
@@ -121,51 +123,24 @@ async def test_reconnect_on_connection_closed(listener):
 
 
 @pytest.mark.asyncio
-async def test_exponential_backoff(listener):
-    """Test that reconnection uses exponential backoff."""
-    connect_times = []
-    
-    async def mock_connect(*args, **kwargs):
-        connect_times.append(asyncio.get_event_loop().time())
-        
-        # Fail first 2 attempts after the accept, succeed on 3rd
-        if len(connect_times) == 1:
-            # First connection: send accept then disconnect
-            mock_ws = AsyncMock()
-            mock_ws.recv = AsyncMock(
-                side_effect=[
-                    '{"type": "accept"}',
-                    websockets.exceptions.ConnectionClosed(None, None)
-                ]
-            )
-            return mock_ws
-        elif len(connect_times) < 4:
-            # Next 2 attempts: fail immediately
-            raise ConnectionError("Connection failed")
-        else:
-            # Finally succeed
-            mock_ws = AsyncMock()
-            mock_ws.recv = AsyncMock(side_effect=['{"type": "accept"}', asyncio.CancelledError()])
-            return mock_ws
-    
-    with patch('websockets.connect', side_effect=mock_connect):
-        await listener.open()
-        
-        # Wait for reconnection attempts
-        await asyncio.sleep(8)  # 1s + 2s + 4s + some buffer
-        
-        # Verify exponential backoff pattern
-        # Should have: initial connection, then reconnects after 1s, 2s, 4s
-        if len(connect_times) >= 3:
-            # Check that delays are roughly 1s, 2s
-            delay1 = connect_times[1] - connect_times[0]
-            delay2 = connect_times[2] - connect_times[1]
-            
-            # Allow some margin for timing variations
-            assert 0.8 <= delay1 <= 1.5, f"First delay should be ~1s, got {delay1}s"
-            assert 1.5 <= delay2 <= 2.5, f"Second delay should be ~2s, got {delay2}s"
-        
-        await listener.close()
+@pytest.mark.parametrize("previous_attempts, expected_delays", [
+    (0, [1, 2, 4]),
+    (5, [32, 60, 60]),
+], ids=["exponential-backoff", "60-second-cap"])
+async def test_reconnect_backoff(listener, previous_attempts, expected_delays):
+    """Observe each retry delay without waiting for real time or random jitter."""
+    listener.retry_policy = RetryPolicy(jitter=0)
+    listener._should_reconnect = True
+    listener._reconnect_attempt = previous_attempts
+    attempts = [ConnectionError(), ConnectionError(), None]
+    with (
+        patch.object(listener, "_connect", side_effect=attempts) as connect,
+        patch("hybrid_connection.listener.asyncio.sleep") as sleep,
+    ):
+        await listener._reconnect_loop()
+
+    assert connect.await_count == 3
+    assert sleep.await_args_list == [call(delay) for delay in expected_delays]
 
 
 @pytest.mark.asyncio
@@ -245,52 +220,6 @@ async def test_reconnect_task_cancelled_on_close(listener):
         assert listener._reconnect_task.cancelled() or listener._reconnect_task.done()
 
 
-@pytest.mark.asyncio
-async def test_max_backoff_60_seconds(listener):
-    """Test that reconnection backoff maxes out at 60 seconds."""
-    connect_times = []
-    
-    async def mock_connect(*args, **kwargs):
-        connect_times.append(asyncio.get_event_loop().time())
-        
-        # Always fail to test max backoff
-        if len(connect_times) < 10:
-            raise ConnectionError("Connection failed")
-        
-        mock_ws = AsyncMock()
-        mock_ws.recv = AsyncMock(return_value='{"type": "accept"}')
-        return mock_ws
-    
-    with patch('websockets.connect', side_effect=mock_connect):
-        # Manually simulate several reconnection attempts to test max backoff
-        listener._should_reconnect = True
-        listener._is_online = False
-        
-        # Set high reconnect attempt number (2^7 = 128 seconds, should be capped at 60)
-        listener._reconnect_attempt = 7
-        
-        # Start reconnect loop
-        reconnect_task = asyncio.create_task(listener._reconnect_loop())
-        
-        # Wait a bit and cancel
-        await asyncio.sleep(0.1)
-        reconnect_task.cancel()
-        
-        try:
-            await reconnect_task
-        except asyncio.CancelledError:
-            pass
-        
-        # The important part is that the delay calculation caps at 60
-        # This is tested via the implementation: min(2 ** (attempt - 1), 60)
-
-
-def _idle_websocket():
-    websocket = AsyncMock()
-    websocket.recv.side_effect = asyncio.Event().wait
-    return websocket
-
-
 async def _cancel_tasks(tasks):
     for task in tasks:
         if task is not None and not task.done():
@@ -302,8 +231,8 @@ async def _cancel_tasks(tasks):
 
 @pytest.mark.asyncio
 async def test_reconnect_retires_previous_control_channel(listener):
-    first = _idle_websocket()
-    second = _idle_websocket()
+    first = idle_websocket()
+    second = idle_websocket()
     disconnected = asyncio.get_running_loop().create_future()
     async def receive_until_disconnect():
         return await disconnected
@@ -344,7 +273,7 @@ async def test_reconnect_retires_previous_control_channel(listener):
 
 @pytest.mark.asyncio
 async def test_open_is_idempotent(listener):
-    websocket = _idle_websocket()
+    websocket = idle_websocket()
     original_tasks = []
     with patch("websockets.connect", new=AsyncMock(return_value=websocket)) as connect:
         try:
@@ -370,7 +299,7 @@ async def test_open_is_idempotent(listener):
 async def test_close_during_open_does_not_leave_a_live_connection(listener):
     connecting = asyncio.Event()
     finish_connecting = asyncio.Event()
-    websocket = _idle_websocket()
+    websocket = idle_websocket()
 
     async def connect(_url, **_kwargs):
         connecting.set()
@@ -427,7 +356,7 @@ async def test_close_ends_connections_iterator(listener):
 @pytest.mark.asyncio
 async def test_reopen_does_not_revive_previous_accept_waiters(listener):
     waiter = asyncio.create_task(listener.accept_connection())
-    with patch("websockets.connect", new=AsyncMock(return_value=_idle_websocket())):
+    with patch("websockets.connect", new=AsyncMock(return_value=idle_websocket())):
         try:
             await asyncio.sleep(0)
             await listener.close()
@@ -443,8 +372,8 @@ async def test_reopen_does_not_revive_previous_accept_waiters(listener):
 
 @pytest.mark.asyncio
 async def test_callback_failure_during_open_does_not_prevent_retry(listener):
-    first = _idle_websocket()
-    second = _idle_websocket()
+    first = idle_websocket()
+    second = idle_websocket()
     listener.on_online = Mock(side_effect=RuntimeError("Online callback failed"))
     listener.on_offline = Mock(side_effect=ValueError("Offline callback failed"))
 
@@ -468,7 +397,7 @@ async def test_callback_failure_during_open_does_not_prevent_retry(listener):
 
 @pytest.mark.asyncio
 async def test_handler_shutdown_does_not_reopen_a_response_socket(listener):
-    listener._websocket = _idle_websocket()
+    listener._websocket = idle_websocket()
     handler_finished = asyncio.Event()
 
     async def handler(_context):
@@ -501,7 +430,7 @@ async def test_handler_shutdown_does_not_reopen_a_response_socket(listener):
 
 @pytest.mark.asyncio
 async def test_cancelled_listener_close_can_be_retried(listener):
-    websocket = _idle_websocket()
+    websocket = idle_websocket()
     closing_started = asyncio.Event()
 
     async def close():
@@ -532,7 +461,7 @@ async def test_cancelled_listener_close_can_be_retried(listener):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_task", [False, True])
 async def test_cancelled_handler_can_close_listener_in_finally(listener, use_task):
-    listener._websocket = _idle_websocket()
+    listener._websocket = idle_websocket()
     handler_started = asyncio.Event()
     handler_finished = asyncio.Event()
 
@@ -560,7 +489,7 @@ async def test_cancelled_handler_can_close_listener_in_finally(listener, use_tas
 
 @pytest.mark.asyncio
 async def test_task_returning_handler_can_initiate_shutdown(listener):
-    listener._websocket = _idle_websocket()
+    listener._websocket = idle_websocket()
     handler_finished = asyncio.Event()
 
     async def shutdown(context):
@@ -594,7 +523,7 @@ async def test_close_before_dispatch_starts_closes_its_coroutine(listener):
 
 @pytest.mark.asyncio
 async def test_listener_close_keeps_handed_off_stream_open(listener):
-    websocket = _idle_websocket()
+    websocket = idle_websocket()
     with patch("websockets.connect", new=AsyncMock(return_value=websocket)):
         await listener._handle_accept(
             {"address": "wss://dc/p?sb-hc-action=accept", "id": "owned-by-caller"}
