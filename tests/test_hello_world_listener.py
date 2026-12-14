@@ -1,13 +1,14 @@
-"""
-Tests for the Hello World listener sample.
+"""Tests for the Hello World sample and both listeners' disconnect handling."""
 
-These tests verify that the sample application is correctly structured
-and can be imported without errors.
-"""
+import asyncio
+import os
+import sys
+from importlib import import_module
+from unittest.mock import AsyncMock
 
 import pytest
-import sys
-import os
+
+from hybrid_connection import RelayError, RetryPolicy
 
 # Add samples directory to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'samples'))
@@ -67,3 +68,19 @@ async def test_listener_creation():
     )
     assert listener is not None
     assert not listener.is_online
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sample_name", ["hello_world_listener", "websocket_listener"])
+async def test_sample_listener_retries_then_reports_terminal_error(sample_name, mocker):
+    sample = import_module(sample_name)
+    first, second = AsyncMock(), AsyncMock()
+    first.recv.side_effect = ConnectionError("temporary disconnect")
+    second.recv.side_effect = RelayError("listener stopped", is_transient=False)
+    mocker.patch("websockets.connect", new=AsyncMock(side_effect=[first, second]))
+    mocker.patch.object(RetryPolicy, "delay", return_value=0)
+
+    with pytest.raises(RelayError, match="listener stopped"):
+        await asyncio.wait_for(sample.main(), timeout=2)
+    first.close.assert_awaited_once()
+    second.close.assert_awaited_once()

@@ -16,6 +16,28 @@ def test_live_relay_url_has_no_duplicate_slash(connection_string, namespace, pat
     assert relay_url.__wrapped__(connection_string) == f"https://{namespace}/{path}"
 
 
+@pytest.mark.asyncio
+async def test_live_http_session_sends_authorization_with_custom_headers(connection_string):
+    """An anonymous-enabled Relay would otherwise hide a missing authorization header."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from tests.test_integration import _relay_session
+
+    async def require_auth(request):
+        if not request.headers.get("ServiceBusAuthorization", "").startswith("SharedAccessSignature "):
+            raise web.HTTPUnauthorized()
+        return web.Response(text=request.headers.get("X-Custom-Header"))
+
+    app = web.Application()
+    app.router.add_get("/demo", require_auth)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/demo"))
+        async with _relay_session(connection_string, url) as session:
+            async with session.get(url, headers={"X-Custom-Header": "value"}) as response:
+                assert response.status == 200
+                assert await response.text() == "value"
+
+
 def test_connection_string_fixture(connection_string):
     """Test that connection_string fixture returns valid string."""
     assert isinstance(connection_string, str)

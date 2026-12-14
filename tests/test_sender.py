@@ -2,9 +2,14 @@
 Unit tests for the sender sample application.
 """
 
-import pytest
+import asyncio
+import runpy
 import sys
+from http import HTTPStatus
 from pathlib import Path
+
+import aiohttp
+import pytest
 
 
 # Add samples directory to path
@@ -32,49 +37,53 @@ def test_sender_main_function_exists():
     assert callable(sender.main)
 
 
+def test_sender_uses_sdk_connection_string_format(monkeypatch):
+    import sender
+
+    monkeypatch.setenv("relay-python", "endpoint=sb://example.servicebus.windows.net/; entitypath=demo")
+    assert sender.get_relay_url() == "https://example.servicebus.windows.net/demo"
+
+
+@pytest.fixture
+def http_session(mocker):
+    session = mocker.MagicMock()
+    session.__aenter__.return_value = session
+    mocker.patch("aiohttp.ClientSession", return_value=session)
+    return session
+
+
 @pytest.mark.asyncio
-async def test_sender_main_with_mock(mocker):
-    """Test sender main() with mocked aiohttp session."""
+@pytest.mark.parametrize("status, body, error", [
+    (200, "<h1>Hello World!</h1>", None),
+    (404, "<h1>Hello World!</h1>", "404"),
+    (401, "", "anonymous sender access"),
+    (200, "<h1>Some other listener</h1>", "Hello World!"),
+])
+async def test_sender_checks_anonymous_response(http_session, status, body, error, capsys):
     import sender
-    
-    # Mock response
-    mock_response = mocker.MagicMock()
-    mock_response.status = 200
-    mock_response.reason = "OK"
-    mock_response.headers = {"Content-Type": "text/html"}
-    mock_response.text = mocker.AsyncMock(return_value="<html>Hello World!</html>")
-    mock_response.__aenter__ = mocker.AsyncMock(return_value=mock_response)
-    mock_response.__aexit__ = mocker.AsyncMock(return_value=None)
-    
-    # Mock session
-    mock_session = mocker.MagicMock()
-    mock_session.get = mocker.MagicMock(return_value=mock_response)
-    mock_session.__aenter__ = mocker.AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = mocker.AsyncMock(return_value=None)
-    
-    # Patch ClientSession
-    mocker.patch("aiohttp.ClientSession", return_value=mock_session)
-    
-    # Run main
-    await sender.main()
-    
-    # Verify session.get was called with correct URL
-    mock_session.get.assert_called_once()
-    call_args = mock_session.get.call_args
-    assert sender.RELAY_URL in str(call_args)
+
+    response = http_session.get.return_value.__aenter__.return_value
+    response.status = status
+    response.reason = HTTPStatus(status).phrase
+    response.headers = {"Content-Type": "text/html"}
+    response.text.return_value = body
+
+    assert await sender.main() == (1 if error else 0)
+    http_session.get.assert_called_once()
+    assert http_session.get.call_args.args == (sender.RELAY_URL,)
+    assert "ServiceBusAuthorization" not in http_session.get.call_args.kwargs.get("headers", {})
+    output = capsys.readouterr()
+    if error:
+        assert error in output.err
+    else:
+        assert body in output.out
 
 
-def test_sender_configuration():
-    """Test that sender configuration matches PRD requirements."""
-    import sender
-    
-    # Verify configuration uses expected URL format
-    assert sender.RELAY_URL.startswith("https://")
-    assert ".servicebus.windows.net/" in sender.RELAY_URL
-    
-    # Verify no authentication headers are required (anonymous sender mode)
-    # This is demonstrated by the simple aiohttp.ClientSession().get() call
-    import inspect
-    source = inspect.getsource(sender.main)
-    assert "session.get" in source
-    assert "ServiceBusAuthorization" not in source  # No auth header required
+@pytest.mark.parametrize("error", [aiohttp.ClientConnectionError("offline"), asyncio.TimeoutError()])
+def test_sender_cli_exits_on_transport_failure(http_session, error, capsys, monkeypatch):
+    http_session.get.side_effect = error
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    with pytest.raises(SystemExit) as exc_info:
+        runpy.run_path(str(samples_dir / "sender.py"), run_name="__main__")
+    assert exc_info.value.code == 1
+    assert capsys.readouterr().err

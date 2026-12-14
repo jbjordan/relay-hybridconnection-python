@@ -56,6 +56,8 @@ async def main():
     listener.on_connecting = lambda: print("Connecting...")
     listener.on_online = lambda: print("Online - Ready to receive requests")
     listener.on_offline = lambda: print("Offline")
+    stopped = asyncio.Event()
+    listener.on_stopped = stopped.set
     
     # Define request handler
     async def request_handler(context):
@@ -79,9 +81,9 @@ async def main():
     print("Listener is online. Press Ctrl+C to exit.")
     
     try:
-        await asyncio.Event().wait()
-    except KeyboardInterrupt:
-        pass
+        await stopped.wait()
+        if listener.last_error is not None:
+            raise listener.last_error
     finally:
         await listener.close()
 
@@ -118,6 +120,8 @@ async def main():
     try:
         async for stream in listener.connections():
             asyncio.create_task(echo(stream))
+        if listener.last_error is not None:
+            raise listener.last_error
     finally:
         await listener.close()
 
@@ -177,6 +181,7 @@ listener = HybridConnectionListener(
 - **`on_connecting`** (Callable): Called when attempting to connect
 - **`on_online`** (Callable): Called when successfully connected
 - **`on_offline`** (Callable): Called when disconnected
+- **`on_stopped`** (Callable): Called on shutdown or when the listener stops retrying
 
 #### Methods
 
@@ -462,8 +467,16 @@ exception types. Response-send failures are terminal, not retried.
 ## Running the Samples
 
 All samples read the Azure Relay connection string from the `relay-python` environment variable.
+Run one listener/sender pair at a time on the same Hybrid Connection. Both listeners
+retry transient disconnects and exit with a nonzero status on terminal failure.
+Press Ctrl+C to stop a listener normally.
 
 ### HTTP – Hello World listener and sender
+
+`sender.py` demonstrates **anonymous HTTP access**. It uses the connection string
+only to build the URL, even when a key is present. Use a test Hybrid Connection
+that allows anonymous senders. For authenticated HTTP requests, see the live
+tests in `tests/test_integration.py`.
 
 Starts a listener that serves an HTML "Hello World" page:
 
@@ -484,6 +497,10 @@ You should see:
 - The sender displays the HTML response
 - The listener logs the incoming request
 
+The sender exits with status 0 only for HTTP 200 with the `Hello World!` heading.
+An unexpected response, connection error or timeout produces a diagnostic on
+stderr and a nonzero exit status.
+
 ### WebSocket rendezvous – echo listener and sender
 
 The WebSocket rendezvous sample establishes a full-duplex WebSocket from the sender to the listener via Azure Relay. The listener echoes every message back to the sender.
@@ -502,9 +519,13 @@ You should see the sender print three round-trip text messages and one binary ro
 
 ## Running Tests
 
-Unit tests use dummy credentials and do not require an Azure connection string.
-Live Azure tests run only when `relay-python` is set and `SKIP_INTEGRATION` is not
-enabled. Set `SKIP_INTEGRATION=1` (or `true`) to disable them explicitly.
+Unit and loopback tests use dummy credentials. CI sets `SKIP_INTEGRATION=1` to
+run both without contacting Azure.
+
+Live tests run only when `relay-python` is set and `SKIP_INTEGRATION` is not
+enabled. Use a dedicated Hybrid Connection with no other listeners and a policy
+with **Listen** and **Send** permissions. Unlike the anonymous HTTP sample, the
+live HTTP tests use `ServiceBusAuthorization` and don't require anonymous access.
 
 ### Run All Tests
 
@@ -516,8 +537,8 @@ pytest
 ### Run Specific Test Categories
 
 ```bash
-# Unit tests only (fast, no network required)
-pytest tests/ -k "not integration"
+# Unit and loopback tests only (no Azure connection required)
+pytest -m "not integration"
 
 # Integration tests (requires Azure Relay connection)
 pytest tests/test_integration.py
@@ -663,7 +684,7 @@ Components:
 - Ensure listener is online (check `on_online` callback)
 - Verify sender is using the correct relay URL
 - Check if "Requires Client Authorization" is enabled (sender needs SAS token)
-- Test with the provided `sender.py` sample
+- Test with `sender.py` only if anonymous senders are allowed
 
 ## References
 
