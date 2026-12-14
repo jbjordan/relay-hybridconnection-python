@@ -220,6 +220,28 @@ async def test_rendezvous_round_trip(fake_relay):
 
 
 @pytest.mark.asyncio
+async def test_websocket_samples_round_trip(fake_relay, mocker, run_sample_cli):
+    """Run the sender CLI against the sample echo handler over loopback."""
+    from samples import websocket_listener
+
+    listener = _make_listener(fake_relay)
+    listener.accept_handler = websocket_listener.accept_handler
+    mocker.patch.object(
+        HybridConnectionClient, "from_connection_string", return_value=_make_client(fake_relay)
+    )
+    await listener.open()
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            sender = tasks.create_task(run_sample_cli("websocket_sender.py"))
+            stream = await asyncio.wait_for(listener.accept_connection(), timeout=5)
+            await websocket_listener.echo(stream)
+        assert sender.result() == 0
+        assert stream.is_closed
+    finally:
+        await listener.close()
+
+
+@pytest.mark.asyncio
 async def test_accept_handler_can_reject(fake_relay):
     """The sender sees the listener's status and reason instead of an open socket."""
     listener = _make_listener(fake_relay)

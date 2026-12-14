@@ -12,32 +12,23 @@ end-to-end exchange.
 """
 
 import asyncio
-import os
 import sys
 from pathlib import Path
 
-# Add the src directory to the path so we can import hybrid_connection.
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+# Support both direct and module execution from a source checkout.
+root = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(root / "src"), str(root)]
 
 from hybrid_connection import HybridConnectionListener  # noqa: E402
-
-
-def get_relay_connection_string() -> str:
-    conn_str = os.environ.get("relay-python")
-    if not conn_str:
-        raise ValueError(
-            "Environment variable 'relay-python' is not set. "
-            "Please set it to your Azure Relay connection string."
-        )
-    return conn_str
+from samples import get_relay_connection_string, print_message
 
 
 def accept_handler(context) -> bool:
     """Optional accept handler. Inspect headers; reject unwanted senders."""
-    headers = context.request.headers
-    print(f"Incoming WebSocket from {headers.get('Host', '?')} (id={context.tracking_id})")
+    host = context.request.get_header("Host", "?")
+    print_message(f"Incoming WebSocket from {host} (id={context.tracking_id})")
     # Example: reject senders that don't supply a custom token header.
-    # if headers.get("X-MyApp-Token") != "expected":
+    # if context.request.get_header("X-MyApp-Token") != "expected":
     #     context.response.status_code = 401
     #     context.response.status_description = "Missing X-MyApp-Token"
     #     return False
@@ -46,18 +37,16 @@ def accept_handler(context) -> bool:
 
 async def echo(stream) -> None:
     """Echo every message the sender sends back to it, until they close."""
-    print(f"Connection {stream.tracking_id} established")
+    print_message(f"Connection {stream.tracking_id} established")
     try:
         async for payload, kind in stream:
-            label = "text" if kind == "text" else "binary"
-            preview = payload[:60] if isinstance(payload, (bytes, str)) else payload
-            print(f"<- ({label}) {preview!r}")
+            print_message(f"<- ({kind}) {payload[:60]!r}")
             await stream.send(payload)
-    except Exception as e:
-        print(f"Connection {stream.tracking_id} error: {e}")
+    except (ConnectionError, TimeoutError) as exc:
+        print(f"Connection {stream.tracking_id} error: {exc}", file=sys.stderr)
     finally:
         await stream.close()
-        print(f"Connection {stream.tracking_id} closed")
+        print_message(f"Connection {stream.tracking_id} closed")
 
 
 async def main() -> None:
@@ -84,7 +73,7 @@ async def main() -> None:
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except ConnectionError as exc:
+    except (ConnectionError, ValueError) as exc:
         sys.exit(f"Listener stopped: {exc}")
     except KeyboardInterrupt:
         sys.exit(0)

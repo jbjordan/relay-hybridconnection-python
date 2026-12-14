@@ -1,8 +1,14 @@
 """Pytest configuration and fixtures for hybrid connection tests."""
 
+import asyncio
+import io
 import os
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import AsyncMock
+
 import pytest
-from unittest.mock import AsyncMock, Mock
 
 
 DUMMY_CONNECTION_STRING = (
@@ -26,6 +32,27 @@ def relay_test_environment(request, monkeypatch):
             )
         return
     monkeypatch.setenv("relay-python", DUMMY_CONNECTION_STRING)
+
+
+@pytest.fixture
+def run_sample_cli(monkeypatch):
+    """Keep the samples' asyncio.run() calls off pytest's event-loop thread."""
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+
+    async def run(filename):
+        script = Path(__file__).resolve().parents[1] / "samples" / filename
+        with pytest.raises(SystemExit) as exit_info:
+            await asyncio.to_thread(runpy.run_path, str(script), run_name="__main__")
+        return exit_info.value.code
+
+    return run
+
+
+@pytest.fixture
+def cp1252_stdout():
+    """Exercise strict Windows output encoding even when CI uses UTF-8."""
+    with io.TextIOWrapper(io.BytesIO(), encoding="cp1252", write_through=True) as output:
+        yield output
 
 
 def get_relay_connection_string() -> str:

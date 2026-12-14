@@ -1,5 +1,6 @@
 """Unit tests for HybridConnectionListener."""
 
+import json
 import secrets
 import string
 
@@ -536,14 +537,13 @@ class TestHybridConnectionListenerRequestDispatch:
             finally:
                 await listener.close()
             
-            # Verify send was called - once for response JSON, once for body
-            assert mock_ws.send.call_count >= 2
-            
-            # Check that response message was sent (Azure Relay format)
-            calls = [str(call) for call in mock_ws.send.call_args_list]
-            # First send should be JSON response
-            first_call = mock_ws.send.call_args_list[0][0][0]
-            assert '"response"' in first_call or isinstance(first_call, str)
+            envelope, body = mock_ws.send.await_args_list
+            response = json.loads(envelope.args[0])["response"]
+            assert response["requestId"] == "req-789"
+            assert response["statusCode"] == 200
+            assert response["responseHeaders"]["Content-Type"] == "text/plain"
+            assert response["body"] is True
+            assert body.args == (b"Hello World",)
 
     async def test_receive_loop_handles_async_handler(self):
         """Test that async request handlers are awaited."""
@@ -682,8 +682,10 @@ class TestHybridConnectionListenerRequestDispatch:
             finally:
                 await listener.close()
             
-            # Should still send a response (default values)
-            assert mock_ws.send.called
+            mock_ws.send.assert_awaited_once()
+            response = json.loads(mock_ws.send.await_args.args[0])["response"]
+            assert response["requestId"] == "req-none"
+            assert response["statusCode"] == 501
 
 
 @pytest.mark.asyncio
@@ -759,8 +761,6 @@ class TestListenerOverloadRendezvousAndLifecycle:
 
     async def test_control_channel_ignores_stray_binary_and_unexpected_commands(self):
         """Unexpected binary frames, renewToken echoes, and unknown JSON commands do not drop the listener."""
-        import json
-
         listener = HybridConnectionListener(self.address, self.token_provider)
         handled = []
         listener.request_handler = lambda ctx: handled.append(ctx.request.url)
@@ -789,7 +789,6 @@ class TestListenerOverloadRendezvousAndLifecycle:
 
     async def test_overloaded_listener_sheds_rendezvous_pointer_and_accept_with_503(self):
         """At max_concurrent_requests, both rendezvous HTTP pointers and WebSocket accepts get HTTP 503."""
-        import json
         import websockets
         from hybrid_connection.options import ListenerLimits
 
@@ -892,7 +891,6 @@ class TestListenerOverloadRendezvousAndLifecycle:
 
     async def test_rendezvous_http_missing_or_invalid_addresses_and_non_binary_body(self):
         """Missing/invalid rendezvous URLs return safely, while a text body frame raises ProtocolError."""
-        import json
         import websockets
         from hybrid_connection.errors import ProtocolError
 
@@ -930,7 +928,6 @@ class TestListenerOverloadRendezvousAndLifecycle:
 
     async def test_large_buffered_response_upgrades_control_request_to_rendezvous_socket(self):
         """A >64 KiB response to a control-channel request automatically upgrades via rendezvous_address."""
-        import json
         import websockets
 
         large_payload = b"R" * (70 * 1024)
