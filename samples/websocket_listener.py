@@ -74,8 +74,8 @@ async def main() -> None:
         async for stream in listener.connections():
             # Run each session in its own task so we can accept new ones.
             asyncio.create_task(echo(stream))
-    except KeyboardInterrupt:
-        pass
+        if listener.last_error is not None:
+            raise listener.last_error
     finally:
         await listener.close()
         print("Listener closed.")
@@ -84,5 +84,7 @@ async def main() -> None:
 if __name__ == "__main__":
     try:
         asyncio.run(main())
+    except ConnectionError as exc:
+        sys.exit(f"Listener stopped: {exc}")
     except KeyboardInterrupt:
         sys.exit(0)

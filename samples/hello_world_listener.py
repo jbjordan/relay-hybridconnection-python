@@ -85,6 +85,8 @@ async def main():
     listener.on_connecting = lambda: print("Connecting to Azure Relay...")
     listener.on_online = lambda: print("Online - Listening for requests")
     listener.on_offline = lambda: print("Offline - Disconnected from relay")
+    stopped = asyncio.Event()
+    listener.on_stopped = stopped.set
     
     # Define the request handler
     async def request_handler(context):
@@ -108,10 +110,9 @@ async def main():
     print("Server listening. Press Ctrl+C to exit.")
     
     try:
-        # Wait forever (until Ctrl+C)
-        await asyncio.Event().wait()
-    except KeyboardInterrupt:
-        print("\nShutting down...")
+        await stopped.wait()
+        if listener.last_error is not None:
+            raise listener.last_error
     finally:
         await listener.close()
         print("Listener closed.")
@@ -120,6 +121,8 @@ async def main():
 if __name__ == "__main__":
     try:
         asyncio.run(main())
+    except ConnectionError as exc:
+        sys.exit(f"Listener stopped: {exc}")
     except KeyboardInterrupt:
         # Handle Ctrl+C gracefully
         sys.exit(0)

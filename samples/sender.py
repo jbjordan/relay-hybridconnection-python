@@ -7,7 +7,15 @@ HTTP GET requests to the listener through the Azure Relay.
 
 import asyncio
 import os
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
 import aiohttp
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+
+from hybrid_connection import RelayConnectionStringBuilder
 
 
 def get_relay_url() -> str:
@@ -26,37 +34,30 @@ def get_relay_url() -> str:
             "Please set it to your Azure Relay connection string."
         )
     
-    endpoint = None
-    entity_path = None
-    
-    for part in conn_str.split(";"):
-        if part.startswith("Endpoint=sb://"):
-            # Extract hostname from sb://hostname/
-            endpoint = part.replace("Endpoint=sb://", "").rstrip("/")
-        elif part.startswith("EntityPath="):
-            entity_path = part.replace("EntityPath=", "")
-    
-    if not endpoint or not entity_path:
-        raise ValueError(
-            "Connection string must contain 'Endpoint' and 'EntityPath' parts."
-        )
-    
-    return f"https://{endpoint}/{entity_path}"
+    address = RelayConnectionStringBuilder(conn_str).build_uri()
+    return urlsplit(address)._replace(scheme="https").geturl()
 
 
 RELAY_URL = get_relay_url()
 
 
-async def main():
-    """Send HTTP GET request to the hybrid connection endpoint and display response."""
+async def main() -> int:
+    """Send an anonymous GET and verify the Hello World listener's response."""
     print(f"Sending request to: {RELAY_URL}")
     print("-" * 60)
     
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(RELAY_URL, timeout=aiohttp.ClientTimeout(total=30)) as response:
+            async with session.get(
+                RELAY_URL, timeout=aiohttp.ClientTimeout(total=30), allow_redirects=False
+            ) as response:
+                if response.status != 200:
+                    print(f"Expected HTTP 200, got {response.status} {response.reason}", file=sys.stderr)
+                    if response.status in (401, 403):
+                        print("This sample requires anonymous sender access.", file=sys.stderr)
+                    return 1
                 print(f"Status: {response.status} {response.reason}")
-                print(f"\nResponse Headers:")
+                print("\nResponse Headers:")
                 for header, value in response.headers.items():
                     print(f"  {header}: {value}")
                 
@@ -65,12 +66,16 @@ async def main():
                 print("=" * 60)
                 body = await response.text()
                 print(body)
-                
-    except aiohttp.ClientError as e:
-        print(f"Error sending request: {e}")
+                if "<h1>Hello World!</h1>" not in body:
+                    print("Missing the expected Hello World! heading.", file=sys.stderr)
+                    return 1
+                return 0
     except asyncio.TimeoutError:
-        print("Request timed out. Is the listener running?")
+        print("Request timed out. Is the listener running?", file=sys.stderr)
+    except aiohttp.ClientError as e:
+        print(f"Error sending request: {e}", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

@@ -5,10 +5,13 @@ These tests connect to a real Azure Relay instance to validate
 the full request/response cycle. They are skipped when relay-python is unset
 or SKIP_INTEGRATION is enabled (1, true, yes, or on).
 """
-import hashlib
-import pytest
 import asyncio
+import hashlib
+from urllib.parse import urlsplit
+
 import aiohttp
+import pytest
+
 from hybrid_connection import (
     AuthorizationError,
     HybridConnectionClient,
@@ -33,20 +36,15 @@ def _relay_auth_headers(connection_string: str, relay_url: str) -> dict[str, str
     return {"ServiceBusAuthorization": provider.get_token(relay_url).token}
 
 
+def _relay_session(connection_string: str, relay_url: str) -> aiohttp.ClientSession:
+    return aiohttp.ClientSession(headers=_relay_auth_headers(connection_string, relay_url))
+
+
 @pytest.fixture
 def relay_url(connection_string):
     """Build the relay URL from connection string."""
-    # Parse connection string to extract namespace and path
-    parts = {}
-    for part in connection_string.split(";"):
-        if "=" in part:
-            key, value = part.split("=", 1)
-            parts[key] = value
-    
-    endpoint = parts.get("Endpoint", "").replace("sb://", "").rstrip("/")
-    entity_path = parts.get("EntityPath", "")
-    
-    return f"https://{endpoint}/{entity_path}"
+    address = RelayConnectionStringBuilder(connection_string).build_uri()
+    return urlsplit(address)._replace(scheme="https").geturl()
 
 
 @pytest.mark.asyncio
@@ -115,7 +113,7 @@ async def test_simple_get_request_response(connection_string, relay_url):
     
     try:
         # Send a request via HTTP
-        async with aiohttp.ClientSession() as session:
+        async with _relay_session(connection_string, relay_url) as session:
             async with session.get(relay_url) as response:
                 status = response.status
                 body = await response.text()
@@ -170,7 +168,7 @@ async def test_post_request_with_body(connection_string, relay_url):
     try:
         # Send a POST request with body
         test_body = "Test payload from integration test"
-        async with aiohttp.ClientSession() as session:
+        async with _relay_session(connection_string, relay_url) as session:
             async with session.post(relay_url, data=test_body) as response:
                 status = response.status
                 body = await response.text()
@@ -219,7 +217,7 @@ async def test_multiple_sequential_requests(connection_string, relay_url):
     
     try:
         # Send multiple requests
-        async with aiohttp.ClientSession() as session:
+        async with _relay_session(connection_string, relay_url) as session:
             for i in range(3):
                 async with session.get(relay_url) as response:
                     status = response.status
@@ -271,7 +269,7 @@ async def test_request_with_custom_headers(connection_string, relay_url):
             "X-Request-ID": "12345"
         }
         
-        async with aiohttp.ClientSession() as session:
+        async with _relay_session(connection_string, relay_url) as session:
             async with session.get(relay_url, headers=custom_headers) as response:
                 status = response.status
                 response_headers = dict(response.headers)
@@ -402,13 +400,12 @@ async def test_large_http_request_and_response_over_rendezvous(connection_string
         await context.response.close()
 
     listener.request_handler = handle_large_payloads
-    headers = _relay_auth_headers(connection_string, relay_url)
 
     await listener.open()
     try:
-        async with aiohttp.ClientSession() as session:
+        async with _relay_session(connection_string, relay_url) as session:
             # 1. Large POST (>64 KiB request pointer) + large (>64 KiB) response
-            async with session.post(relay_url, data=large_request_body, headers=headers) as resp:
+            async with session.post(relay_url, data=large_request_body) as resp:
                 body = await resp.read()
                 assert resp.status == 200
                 assert resp.headers.get("X-Request-Bytes") == str(len(large_request_body))
@@ -416,7 +413,7 @@ async def test_large_http_request_and_response_over_rendezvous(connection_string
                 assert body == large_response_body
 
             # 2. Small GET over control channel upgraded to rendezvous for >64 KiB response
-            async with session.get(relay_url, headers=headers) as resp:
+            async with session.get(relay_url) as resp:
                 upgraded_body = await resp.read()
                 assert resp.status == 200
                 assert resp.headers.get("X-Request-Bytes") == "0"
@@ -444,7 +441,6 @@ async def test_streaming_http_request_and_streaming_response(connection_string, 
         await context.response.close()
 
     listener.request_handler = stream_echo_handler
-    headers = _relay_auth_headers(connection_string, relay_url)
     source_chunks = [b"A" * 32768, b"B" * 32768, b"C" * 16384]  # 80 KiB total
 
     async def upload_chunks():
@@ -454,8 +450,8 @@ async def test_streaming_http_request_and_streaming_response(connection_string, 
 
     await listener.open()
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(relay_url, data=upload_chunks(), headers=headers) as resp:
+        async with _relay_session(connection_string, relay_url) as session:
+            async with session.post(relay_url, data=upload_chunks()) as resp:
                 response_bytes = await resp.read()
                 assert resp.status == 200
                 expected = b"".join(source_chunks) + f"|total={sum(len(c) for c in source_chunks)}".encode("ascii")
@@ -484,7 +480,7 @@ async def test_live_runtime_information_reports_active_listener(connection_strin
 
 @pytest.mark.asyncio
 async def test_live_token_renewal_over_open_control_channel(connection_string, relay_url):
-    """Verify short-lived SAS tokens renew over an open control channel without dropping traffic."""
+    """Verify traffic before and after the initial SAS expires without a reconnect."""
     builder = RelayConnectionStringBuilder(connection_string)
     if not builder.shared_access_key_name or not builder.shared_access_key:
         pytest.skip("Live token renewal test requires a SharedAccessKey connection string")
@@ -500,25 +496,31 @@ async def test_live_token_renewal_over_open_control_channel(connection_string, r
         context.response.output_stream.write(b"still-online-after-renewal")
         await context.response.close()
 
-    listener.request_handler = ok_handler
-    headers = _relay_auth_headers(connection_string, relay_url)
+    async def check_traffic(session):
+        async with session.get(relay_url) as resp:
+            assert resp.status == 200
+            assert await resp.read() == b"still-online-after-renewal"
 
+    listener.request_handler = ok_handler
     await listener.open()
     try:
-        initial_token = listener._current_token.token
+        initial_token = listener._current_token
+        initial_channel = listener._websocket
+        assert initial_token is not None and initial_channel is not None
 
-        # Wait for the 50% renewal window (~4s) to send renewToken and update _current_token
-        async with asyncio.timeout(12):
-            while listener._current_token.token == initial_token:
-                await asyncio.sleep(0.25)
+        async with _relay_session(connection_string, relay_url) as session:
+            await check_traffic(session)
+            async with asyncio.timeout(12):
+                while (
+                    not initial_token.is_expired
+                    or listener._current_token.token == initial_token.token
+                ):
+                    await asyncio.sleep(0.25)
+            assert not listener._current_token.is_expired
+            await check_traffic(session)
 
         assert listener.is_online
-        assert listener._current_token.token != initial_token
-
-        async with aiohttp.ClientSession() as session:
-            async with session.get(relay_url, headers=headers) as resp:
-                assert resp.status == 200
-                assert await resp.read() == b"still-online-after-renewal"
+        assert listener._websocket is initial_channel
     finally:
         await listener.close()
 
